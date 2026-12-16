@@ -148,6 +148,34 @@
   };
   const choix = e.reglages || {};
   expliquer(choix);
+
+  // ── Qui remplit ──
+  /** @param {string} qui @param {any} etatChrome */
+  function remplisseur(qui, etatChrome) {
+    for (const b of document.querySelectorAll("[data-remplisseur]")) b.setAttribute("aria-checked", String(/** @type {HTMLElement} */ (b).dataset.remplisseur === qui));
+    const coffre = qui === "coffre";
+    $("t-remplisseur").textContent = coffre ? "Coffre remplit" : "Google remplit";
+    $("s-remplisseur").textContent = coffre ? "Remplissage de Chrome coupé" : "Coffre reste dans cette fenêtre";
+    for (const l of document.querySelectorAll("[data-google]")) /** @type {HTMLElement} */ (l).hidden = coffre;
+    const tenus = Object.values(etatChrome || {}).filter((x) => /** @type {any} */ (x).tenu).length;
+    const actifs = Object.values(etatChrome || {}).filter((x) => /** @type {any} */ (x).actif).length;
+    const note = coffre && (tenus || actifs)
+      ? "Chrome garde la main sur une partie de son remplissage (règle de l'entreprise ou autre extension)."
+      : coffre ? "Ton iPhone ne reçoit plus les nouveaux mots de passe : ils vont dans Coffre." : "";
+    $("note-remplisseur").hidden = !note;
+    $("note-remplisseur").textContent = note;
+  }
+  remplisseur(choix.remplisseur || "google", e.chrome);
+  for (const b of /** @type {NodeListOf<HTMLElement>} */ (document.querySelectorAll("[data-remplisseur]"))) {
+    b.addEventListener("click", async () => {
+      const qui = b.dataset.remplisseur;
+      if (qui === choix.remplisseur) return;
+      // Le geste de la personne est ICI : la demande de permission ne peut partir que de cette page.
+      if (qui === "coffre" && !(await chrome.permissions.request({ permissions: ["privacy"] }))) return;
+      const r = await demander("remplisseur", { valeur: qui });
+      if (r.ok) { choix.remplisseur = qui; remplisseur(qui, r.chrome); }
+    });
+  }
   for (const b of /** @type {NodeListOf<HTMLInputElement>} */ (document.querySelectorAll("[data-reglage]"))) {
     const nom = /** @type {string} */ (b.dataset.reglage);
     b.checked = choix[nom] === true;

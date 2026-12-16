@@ -111,6 +111,33 @@ async function seMettreAJour() {
   if (!await avecMemoire((x) => Object.keys(x.captures).length)) chrome.runtime.reload();
 }
 
+// ── Le remplissage de Chrome, coupé en mode « coffre » ─────────────────────────────────────────────────────────────────
+// Les trois réglages que Chrome laisse à une extension. Retour à Google : `clear()`, jamais un « faux » laissé derrière (le reproche
+// fait à d'autres gestionnaires). Une règle d'entreprise ou une autre extension peut garder la main : `etatDeChrome` le dit.
+const CHROME = /** @type {const} */ (["passwordSavingEnabled", "autofillAddressEnabled", "autofillCreditCardEnabled"]);
+
+async function appliquerRemplisseur() {
+  if (!(await chrome.permissions.contains({ permissions: ["privacy"] }))) return;
+  const coffre = (await R.brut()).remplisseur === "coffre";
+  for (const k of CHROME) {
+    const s = /** @type {any} */ (chrome.privacy.services)[k];
+    await (coffre ? s.set({ value: false }) : s.clear({})).catch(() => undefined);
+  }
+}
+
+/** Ce que Chrome fait vraiment : par réglage, sa valeur et qui la tient. null sans la permission. */
+async function etatDeChrome() {
+  if (!(await chrome.permissions.contains({ permissions: ["privacy"] }))) return null;
+  /** @type {Record<string, {actif: boolean, tenu: boolean}>} */
+  const e = {};
+  for (const k of CHROME) {
+    const d = await /** @type {any} */ (chrome.privacy.services)[k].get({}).catch(() => null);
+    if (d) e[k] = { actif: d.value === true, tenu: d.levelOfControl === "controlled_by_other_extensions" || d.levelOfControl === "not_controllable" };
+  }
+  return e;
+}
+chrome.runtime.onStartup.addListener(() => { appliquerRemplisseur(); });
+
 // ── Messages des pages ─────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** @type {Record<string, (msg: any, o: import("./fond-remplir.js").Envoyeur) => Promise<unknown>>} */
@@ -250,7 +277,7 @@ const DE_L_EXTENSION = {
   async etat(msg) {
     const [r, exclus, reglages] = await Promise.all([natif({ action: "ping" }), liste("exclus"), R.lire()]);
     const m = await avecMemoire((x) => ({ captures: Object.values(x.captures).sort((a, b) => b.ts - a.ts).map(resume), perdues: x.perdues }));
-    return { ok: true, app: r.ok === true, erreur: r.error, exclus, reglages, ...m };
+    return { ok: true, app: r.ok === true, erreur: r.error, exclus, reglages: await R.brut(), chrome: await etatDeChrome(), ...m };
   },
   async reprendre(msg) {
     const c = await avecMemoire((m) => { const x = m.captures[msg.id]; if (x) { x.tard = false; x.tab = msg.tab; } return x; });
@@ -262,8 +289,16 @@ const DE_L_EXTENSION = {
     else await chrome.storage.local.set({ exclus: (await liste("exclus")).filter((x) => x !== msg.hote) });
     return { ok: true };
   },
+  /** Qui remplit. La permission « privacy » est demandée par la fenêtre (elle seule a le geste de la personne). */
+  async remplisseur(msg) {
+    if (msg.valeur !== "google" && msg.valeur !== "coffre") return { ok: false };
+    if (msg.valeur === "coffre" && !(await chrome.permissions.contains({ permissions: ["privacy"] }))) return { ok: false, permission: true };
+    await R.poser("remplisseur", msg.valeur);
+    await appliquerRemplisseur();
+    return { ok: true, chrome: await etatDeChrome() };
+  },
   async reglage(msg) {
-    if (!Object.hasOwn(R.DEFAUT, msg.nom) || typeof msg.valeur !== "boolean") return { ok: false };
+    if (msg.nom === "remplisseur" || !Object.hasOwn(R.DEFAUT, msg.nom) || typeof msg.valeur !== "boolean") return { ok: false };
     await R.poser(msg.nom, msg.valeur);
     return { ok: true };
   },

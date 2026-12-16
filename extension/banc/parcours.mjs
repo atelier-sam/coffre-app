@@ -8,6 +8,11 @@ const { chromium } = createRequire("/p/")("playwright");
 const D = "/tmp/banc", EXT = "/tmp/ext", ID = "cjhheajljcaondfpolbpfihgpbeaffib", SORTIE = process.env.SORTIE || "/sortie";
 mkdirSync(`${D}/profil/NativeMessagingHosts`, { recursive: true });
 cpSync("/e", EXT, { recursive: true });
+{ // La permission « privacy » est optionnelle : Chrome la demanderait par une fenêtre que le banc ne sait pas cliquer. Accordée d'office ici.
+  const m = JSON.parse(readFileSync(`${EXT}/manifest.json`, "utf8"));
+  m.permissions.push("privacy");
+  writeFileSync(`${EXT}/manifest.json`, JSON.stringify(m));
+}
 cpSync("/e/banc/faux-hote.mjs", `${D}/hote.mjs`);
 chmodSync(`${D}/hote.mjs`, 0o755);
 const manifeste = JSON.stringify({ name: "com.atelier.coffre", description: "banc", path: `${D}/hote.mjs`, type: "stdio", allowed_origins: [`chrome-extension://${ID}/`] });
@@ -488,6 +493,24 @@ const cas = {
     await page.click("input[type=email]");
     assert.equal(await menu(page, 1200), null);
     await page.close();
+  },
+  async "qui remplit : Coffre coupe le remplissage de Chrome, Google le lui rend"() {
+    const chromeDit = () => sw.evaluate(async () => Promise.all(["passwordSavingEnabled", "autofillAddressEnabled", "autofillCreditCardEnabled"]
+      .map(async (k) => { const d = await chrome.privacy.services[k].get({}); return [d.value, d.levelOfControl]; })));
+    assert.ok((await chromeDit()).every(([v]) => v === true), "Chrome remplit d'origine");
+    const f = await fenetre(null);
+    await f.click("#roue");
+    await f.click("[data-remplisseur=coffre]");
+    await f.locator("#t-remplisseur", { hasText: "Coffre remplit" }).waitFor();
+    assert.deepEqual(await chromeDit(), Array(3).fill([false, "controlled_by_this_extension"]));
+    assert.equal(await f.locator("label[data-google]").first().isVisible(), false, "les réglages fins de Google sont cachés");
+    assert.equal((await sw.evaluate(() => chrome.storage.local.get("reglages"))).reglages.remplisseur, "coffre");
+    await attendre(250);
+    await vue(f, "14-qui-remplit-coffre");
+    await f.click("[data-remplisseur=google]");
+    await f.locator("#t-remplisseur", { hasText: "Google remplit" }).waitFor();
+    assert.ok((await chromeDit()).every(([v, c]) => v === true && c !== "controlled_by_this_extension"), "rendu à Chrome, rien laissé derrière");
+    await f.close();
   },
   async "une page ne peut pas parler comme le cadre, rien ne reste sur le disque"() {
     const disque = await sw.evaluate(() => chrome.storage.local.get());

@@ -31,7 +31,7 @@ final class EtatChrome {
     }
 
     func relire() async {
-        if auBanc { profils = [ProfilChrome(dir: "a", name: "Atelier"), ProfilChrome(dir: "b", name: "Perso")]; return }
+        if auBanc { profils = [ProfilChrome(dir: "a", name: "Travail"), ProfilChrome(dir: "b", name: "Perso")]; return }
         let l = await Task.detached { ProfilsChrome.lister().filter { $0.sertEncore() } }.value
         if l != profils { withAnimation(Mouvement.remplacement) { profils = l } }
     }

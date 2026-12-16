@@ -37,10 +37,17 @@
 </main>
 
 <main id="v-reglages" hidden>
-  <section><h2>Dans les pages</h2>
+  <section><h2>Qui remplit</h2>
     <div class="carte">
-      <label class="reglage"><span class="g"><span class="t">Liste dans les champs</span><span class="s" id="s-champs"></span></span><input type="checkbox" class="bascule" data-reglage="champs"></label>
-      <label class="reglage"><span class="g"><span class="t">Ranger les nouveaux comptes</span><span class="s" id="s-comptes"></span></span><input type="checkbox" class="bascule" data-reglage="comptes"></label>
+      <div class="reglage"><span class="g"><span class="t" id="t-remplisseur"></span><span class="s" id="s-remplisseur"></span></span>
+        <span class="segments" role="radiogroup" aria-label="Qui remplit"><button role="radio" data-remplisseur="google">Google</button><button role="radio" data-remplisseur="coffre">Coffre</button></span></div>
+      <div class="note" id="note-remplisseur" hidden></div>
+    </div>
+  </section>
+  <section id="fins"><h2>Dans les pages</h2>
+    <div class="carte">
+      <label class="reglage" data-google><span class="g"><span class="t">Liste dans les champs</span><span class="s" id="s-champs"></span></span><input type="checkbox" class="bascule" data-reglage="champs"></label>
+      <label class="reglage" data-google><span class="g"><span class="t">Ranger les nouveaux comptes</span><span class="s" id="s-comptes"></span></span><input type="checkbox" class="bascule" data-reglage="comptes"></label>
       <label class="reglage"><span class="g"><span class="t">Ranger les clés copiées</span><span class="s">Jetons et clés d'API</span></span><input type="checkbox" class="bascule" data-reglage="cles"></label>
     </div>
   </section>

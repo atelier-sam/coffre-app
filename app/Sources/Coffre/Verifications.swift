@@ -135,7 +135,7 @@ final class Verifications {
     }
 
     func lireProfils() async {
-        profils = auBanc ? [ProfilChrome(dir: "a", name: "Atelier"), ProfilChrome(dir: "b", name: "Perso")]
+        profils = auBanc ? [ProfilChrome(dir: "a", name: "Travail"), ProfilChrome(dir: "b", name: "Perso")]
             : await Task.detached {
                 let tous = ProfilsChrome.lister(), utiles = tous.filter { $0.sertEncore() }
                 return utiles.isEmpty ? tous : utiles
