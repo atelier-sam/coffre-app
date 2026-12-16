@@ -6,7 +6,7 @@
 // deux questions pour le même compte : c'est ce qui fait désinstaller un gestionnaire.
 (() => {
   "use strict";
-  // UN SEUL remplisseur (Samuel, 16/12) : « soit désactiver totalement l'un, soit totalement l'autre ». En mode « coffre », Coffre
+  // UN SEUL remplisseur : deux gestionnaires sur le même champ se gênent, il faut couper totalement l'un ou l'autre. En mode « coffre », Coffre
   // s'ouvre dans les champs et range les comptes, et Chrome a son propre remplissage coupé (fond.js) ; les deux réglages fins
   // gardent leur valeur pour le retour à Google.
   /** @typedef {{remplisseur: "google" | "coffre", champs: boolean, comptes: boolean, cles: boolean}} Choix */
