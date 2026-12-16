@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><title>Coffre</title>
+<link rel="stylesheet" href="style.css">
+<style>
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 0 0 0 0 .09'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E") 0 0/120px 120px}
+#liste{display:flex;flex-direction:column;gap:1px;padding:5px;max-height:300px;overflow-y:auto}
+.opt{display:flex;align-items:center;gap:10px;width:100%;padding:6px 8px;border:0;border-radius:8px;background:none;text-align:left;cursor:pointer}
+.opt:hover,.opt:focus-visible{background:color-mix(in oklch,var(--accent) 16%,transparent);outline:none}
+.opt>svg{color:var(--attenue)}
+.opt .t,.opt .s{display:block}
+.opt:disabled{cursor:default}
+.opt:disabled:not(.choisi){opacity:.45}
+.opt .tuile.cle{background:color-mix(in oklch,var(--accent) 18%,transparent);color:var(--accent)}
+</style>
+</head>
+<body>
+<div id="liste" role="menu" aria-label="Comptes de ce site"></div>
+<script src="detecteur.js"></script><script src="commun.js"></script><script src="menu.js"></script>
+</body>
+</html>

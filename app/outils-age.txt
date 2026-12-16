@@ -1,0 +1,10 @@
+# Les outils de chiffrement embarqués dans Coffre.app (Contents/Helpers), re-signés avec l'app. Une ligne : nom, adresse,
+# empreinte SHA-256 de l'archive. construire.sh refuse une archive dont l'empreinte diffère.
+#
+# Pourquoi age 1.3.1 et age-plugin-se 0.2.1, pas 1.4.0 et 0.3.0 (sortis le 01/12/2026) : age 1.4 chiffre pour l'enclave en
+# stanza `p256tagv2`, que le service refuse aujourd'hui (service/coffre_service/age.py), et refuse de mélanger clés
+# classiques et post-quantiques. Passer au post-quantique est un chantier à part (service, clé papier, rechiffrement) ;
+# ces deux versions-là bougeront ensemble, jamais l'une sans l'autre.
+age-arm64     https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-darwin-arm64.tar.gz     01120ea2cbf0463d4c6bd767f99f3271bbed1cdc8a9aa718a76ba1fe4f01998b
+age-amd64     https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-darwin-amd64.tar.gz     2b233301ad21ab7b1eabd9ae1198a164005fa4928fcdd745d47c39f8593209d7
+age-plugin-se https://github.com/remko/age-plugin-se/releases/download/v0.2.1/age-plugin-se-v0.2.1-macos.zip d88104198f99441ce4b699227eacdb6e72ab67c65b2a31273aa3ccc96ef81f47

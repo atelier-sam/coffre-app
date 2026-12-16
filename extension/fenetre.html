@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><title>Coffre</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="fenetre.css">
+</head>
+<body>
+<header>
+  <button class="icone" id="retour" data-i="chevl" data-s="17" title="Retour" aria-label="Retour" hidden></button>
+  <span class="tuile p" id="tuile" hidden></span>
+  <h1 id="titre">Coffre</h1>
+  <span class="outils" id="outils">
+    <button class="icone" id="plus" data-i="plus" data-s="17" title="Ranger une clé" aria-label="Ranger une clé"></button>
+    <button class="icone" id="app" data-i="app" data-s="16" title="Ouvrir Coffre.app" aria-label="Ouvrir Coffre.app"></button>
+    <button class="icone" id="roue" data-i="reglages" data-s="16" title="Réglages" aria-label="Réglages"></button>
+  </span>
+</header>
+
+<main id="v-site">
+  <div class="carte" id="comptes" hidden></div>
+  <div class="vide" id="vide" role="status" hidden><span class="rond" id="vide-signe"></span><p id="vide-titre"></p><p class="s" id="vide-sous"></p><button class="bouton principal" id="vide-geste" hidden></button></div>
+  <div class="note" id="note-site" role="status" hidden></div>
+  <section id="attente" hidden><h2>À ranger</h2><div class="carte" id="captures"></div><div class="note alerte" id="perdues" hidden></div></section>
+</main>
+
+<main id="v-cle" hidden>
+  <form id="main" autocomplete="off">
+    <div class="carte">
+      <div class="ligne"><label for="service">Service</label><span class="champ"><input id="service" list="services" spellcheck="false" placeholder="github"><span class="neuf" id="neuf" hidden>nouveau</span></span></div>
+      <div class="ligne"><label for="champ">Champ</label><span class="champ"><input id="champ" list="champs" spellcheck="false" placeholder="api_key"></span></div>
+      <div class="ligne"><label for="valeur">Valeur</label><span class="champ"><input id="valeur" type="password" autocomplete="off" spellcheck="false"></span></div>
+    </div>
+    <div class="note" id="note" role="status" hidden></div>
+    <button class="bouton principal large" id="ranger" disabled>Ranger</button>
+  </form>
+</main>
+
+<main id="v-reglages" hidden>
+  <section><h2>Dans les pages</h2>
+    <div class="carte">
+      <label class="reglage"><span class="g"><span class="t">Liste dans les champs</span><span class="s" id="s-champs"></span></span><input type="checkbox" class="bascule" data-reglage="champs"></label>
+      <label class="reglage"><span class="g"><span class="t">Ranger les nouveaux comptes</span><span class="s" id="s-comptes"></span></span><input type="checkbox" class="bascule" data-reglage="comptes"></label>
+      <label class="reglage"><span class="g"><span class="t">Ranger les clés copiées</span><span class="s">Jetons et clés d'API</span></span><input type="checkbox" class="bascule" data-reglage="cles"></label>
+    </div>
+  </section>
+  <section><h2>Sites ignorés</h2>
+    <div class="carte" id="ignores"></div>
+  </section>
+  <section>
+    <div class="carte">
+      <button class="reglage" id="raccourci"><span class="g"><span class="t">Raccourci clavier</span></span><span class="s" id="touches"></span><span data-i="chevr" data-s="14" class="suite"></span></button>
+      <div class="reglage"><span class="g"><span class="t">Coffre.app</span></span><span class="s" id="lien"></span><span class="point" id="point"></span></div>
+    </div>
+  </section>
+</main>
+<datalist id="services"></datalist><datalist id="champs"></datalist>
+<script src="detecteur.js"></script><script src="commun.js"></script><script src="fenetre.js"></script>
+</body>
+</html>

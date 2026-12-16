@@ -1,0 +1,60 @@
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# Le conteneur `coffre` sur le serveur. Joué par deploy/deployer-hote.sh, jamais à la main :
+#   COFFRE_TAG=<sha> COFFRE_RACINE=/mnt/cache/appdata/coffre \
+#     docker compose -p coffre-<sha12>-<horodatage> -f deploy/docker-compose.yml up -d --no-build coffre
+#
+# UN PROJET COMPOSE PAR TENTATIVE (`-p coffre-<sha12>-<horodatage>`) : compose retrouve « son » conteneur
+# par ses labels, pas par son nom. Avec un nom de projet fixe, la recréation SUPPRIMERAIT le
+# conteneur d'avant ; ici, le déployeur l'ARRÊTE et le RENOMME (`coffre-avant-<horodatage>`),
+# puis ce compose crée le neuf sous le nom `coffre`. Jamais un conteneur supprimé (règle de l'utilisateur) ;
+# le retour arrière est un simple redémarrage de l'ancien, sur SA configuration à lui.
+#
+# CE QUE CE FICHIER NE DÉCLARE PAS, À DESSEIN (gardé par tests/service/test_service_deploiement) :
+#   · aucun `ports:` — le service écoute un socket Unix, joignable par le portier (root) seul ;
+#   · aucun réseau : `network_mode: none` — le service n'a besoin de parler à personne ;
+#   · aucun docker.sock, aucun secret, aucun `.env`, aucun `build:` (l'image vient du commit).
+# ═══════════════════════════════════════════════════════════════════════════════════════
+services:
+  coffre:
+    image: coffre:${COFFRE_TAG:?COFFRE_TAG manquant — le déploiement passe par deploy/deployer-hote.sh, qui le pose à l empreinte du commit}
+    pull_policy: never
+    container_name: coffre
+    # Règle d'un autre projet : init obligatoire (git lance des enfants).
+    init: true
+    restart: unless-stopped
+    user: "20611:20611"
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+    stop_grace_period: 30s
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    volumes:
+      - type: bind
+        source: ${COFFRE_RACINE:?COFFRE_RACINE manquant}/depot.git
+        target: /coffre/depot.git
+      - type: bind
+        source: ${COFFRE_RACINE:?COFFRE_RACINE manquant}/run
+        target: /coffre/run
+      - type: bind
+        source: ${COFFRE_RACINE:?COFFRE_RACINE manquant}/config
+        target: /coffre/config
+        read_only: true
+      - type: bind
+        source: ${COFFRE_RACINE:?COFFRE_RACINE manquant}/journal
+        target: /coffre/journal
+      - type: bind
+        source: ${COFFRE_RACINE:?COFFRE_RACINE manquant}/sauvegarde
+        target: /coffre/sauvegarde
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

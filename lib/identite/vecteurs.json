@@ -1,0 +1,236 @@
+{
+ "format": 1,
+ "note": "Généré par outils/generer_vecteurs.py sous /usr/bin/python3 ; attentes VÉRIFIÉES hors du code.",
+ "norm": [
+  {
+   "entree": "  Alice.Martin@Example.COM ",
+   "sortie": "alice.martin@example.com"
+  },
+  {
+   "entree": "﻿abc﻿",
+   "sortie": "abc"
+  },
+  {
+   "entree": "İ",
+   "sortie": "i̇"
+  },
+  {
+   "entree": "ΣΑΣ",
+   "sortie": "σας"
+  },
+  {
+   "entree": "Å",
+   "sortie": "å"
+  },
+  {
+   "entree": "é",
+   "sortie": "é"
+  },
+  {
+   "entree": "ẞ",
+   "sortie": "ß"
+  },
+  {
+   "entree": "",
+   "sortie": ""
+  }
+ ],
+ "norm_erreurs": [
+  "͸x",
+  "ࡰ"
+ ],
+ "hote": [
+  {
+   "url": "https://WWW.Example.COM./login",
+   "hote": "example.com"
+  },
+  {
+   "url": "https://user@host:443/",
+   "hote": "host"
+  },
+  {
+   "url": "http://host:80/x",
+   "hote": "host"
+  },
+  {
+   "url": "https://host:8443/",
+   "hote": "host:8443"
+  },
+  {
+   "url": "http://[::1]:8080/",
+   "hote": "[::1]:8080"
+  },
+  {
+   "url": "http://[0:0:0:0:0:0:0:1]/",
+   "hote": "[::1]"
+  },
+  {
+   "url": "https://straße.de",
+   "hote": "xn--strae-oqa.de"
+  },
+  {
+   "url": "https://münchen.de",
+   "hote": "xn--mnchen-3ya.de"
+  },
+  {
+   "url": "https://example。com",
+   "hote": "example.com"
+  },
+  {
+   "url": "https://ΣΑΣ.gr",
+   "hote": "xn--mxa9ab.gr"
+  },
+  {
+   "url": "https://i❤.ws",
+   "hote": "xn--i-7iq.ws"
+  },
+  {
+   "url": "android://AbC123==@com.Example.App/",
+   "hote": "android:com.example.app"
+  },
+  {
+   "url": "androidapp://com.x.y",
+   "hote": "android:com.x.y"
+  },
+  {
+   "url": "iosapp://fr.Exemple.Chat",
+   "hote": "ios:fr.exemple.chat"
+  },
+  {
+   "url": "example.com/login",
+   "hote": "example.com"
+  },
+  {
+   "url": "https://www.com",
+   "hote": "www.com"
+  },
+  {
+   "url": "https://www.a.b",
+   "hote": "a.b"
+  },
+  {
+   "url": "https://ai.exemple.fr",
+   "hote": "ai.exemple.fr"
+  },
+  {
+   "url": "https://vault.exemple.fr/#/login",
+   "hote": "vault.exemple.fr"
+  },
+  {
+   "url": "http://10.0.0.5:3200/gitea",
+   "hote": "10.0.0.5:3200"
+  },
+  {
+   "url": "ftp://Files.Example.org:21/",
+   "hote": "ftp:files.example.org:21"
+  },
+  {
+   "url": "https://xn--mnchen-3ya.de",
+   "hote": "xn--mnchen-3ya.de"
+  }
+ ],
+ "hote_erreurs": [
+  "https://a..b",
+  "",
+  "https://[::1",
+  "https://host:99999/",
+  "https://host:8x/"
+ ],
+ "secret_erreurs": [
+  [
+   "Nord",
+   "a b"
+  ],
+  [
+   "nord",
+   ""
+  ],
+  [
+   "no/rd",
+   "x"
+  ]
+ ],
+ "hkdf_rfc5869_cas1": {
+  "ikm": "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+  "sel": "000102030405060708090a0b0c",
+  "info": "f0f1f2f3f4f5f6f7f8f9",
+  "longueur": 42,
+  "okm": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+ },
+ "cle_test": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+ "k_id": "30d6a89a846c38244ef8a0ffae4c5f88ce4bfc2adb16e133b69b9c27305be5e7",
+ "k_sceau": "52d2ae5c4b363369ccdb4b16a7991428690ca5ed9eab6b29a7736a5ede3a5099",
+ "identifiants": [
+  {
+   "type": "secret",
+   "canon": "nord|postgres_password",
+   "id": "50025641756b77eddac31ae4af81579f"
+  },
+  {
+   "type": "secret",
+   "canon": "caisse_suivi|enablebanking.client_id",
+   "id": "a69d6f8d2c1008a614dbd7ec2cc80263"
+  },
+  {
+   "type": "site",
+   "canon": "example.com|alice.martin@example.com",
+   "id": "ca21e7feed7e6b1f0ae26f34924b7e9f"
+  },
+  {
+   "type": "site",
+   "canon": "android:com.example.app|",
+   "id": "3da94ac19f2651b8df7f2739361050d1"
+  },
+  {
+   "type": "site",
+   "canon": "xn--strae-oqa.de|ß",
+   "id": "3cc3d8624a188796f9ee8a7be42cc15a"
+  },
+  {
+   "type": "note",
+   "canon": "codes wifi maison",
+   "id": "1afbde167ca04c4af08b2ffdfc9bf58e"
+  }
+ ],
+ "clair": {
+  "entree": {
+   "type": "secret",
+   "magasin": "infra",
+   "id": "50025641756b77eddac31ae4af81579f",
+   "service": "nord",
+   "champ": "postgres_password",
+   "valeur": "s3cret-de-test\n",
+   "modifie": "2026-09-08T14:00:41Z",
+   "modifie-provenance": "git",
+   "ecrit": "2026-09-27T20:00:00Z",
+   "auteur": "migration",
+   "precedent": "absent",
+   "motif": "fusion de test"
+  },
+  "longueur": 512,
+  "sha256": "26709475abda6e811ec67e37ebbe1b7a6ce0c8277a921ae3b0b6ee32a1ea0e50",
+  "texte": "\nformat: 1\ntype: secret\nmagasin: infra\nid: 50025641756b77eddac31ae4af81579f\nservice: nord\nchamp: postgres_password\nvaleur64: czNjcmV0LWRlLXRlc3QK\nmodifie: 2026-09-08T14:00:41Z\nmodifie-provenance: git\necrit: 2026-09-27T20:00:00Z\nauteur: migration\nprecedent: absent\nmotif64: ZnVzaW9uIGRlIHRlc3Q=\nbourrage: 000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\nsceau: fe185b9065ac0b90a0aaeff23eef47ed820a409537bae8344329f8e8dc4a733e\n"
+ },
+ "sortie_lecture": [
+  {
+   "valeur": "abc",
+   "sortie": "abc\n"
+  },
+  {
+   "valeur": "abc\n",
+   "sortie": "abc\n"
+  },
+  {
+   "valeur": "abc\r\n\n",
+   "sortie": "abc\n"
+  },
+  {
+   "valeur": "a\nb",
+   "sortie": "a\nb\n"
+  },
+  {
+   "valeur": "",
+   "sortie": "\n"
+  }
+ ]
+}

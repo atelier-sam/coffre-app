@@ -1,0 +1,8 @@
+# Contexte de construction de deploy/Dockerfile (BuildKit lit « <Dockerfile>.dockerignore » à
+# côté du Dockerfile, avant tout .dockerignore racine). L'image ne copie que service/ : le reste
+# n'a rien à faire dans le contexte envoyé au démon.
+*
+!service/requirements.txt
+!service/coffre_service/
+**/__pycache__
+**/*.pyc

@@ -1,0 +1,3 @@
+# Vendorisé tel quel : idna 3.11 (kjd/idna, BSD-3-Clause), copié le 2026-09-27 depuis
+# le site-packages du Python 3.9 d'Apple. NE PAS MODIFIER : mettre à jour = recopier une version
+# publiée ET rejouer les vecteurs de lib/identite (le canon des hôtes en dépend).

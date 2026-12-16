@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# portier — la SEULE porte du Mac vers le coffre (API.md § 1, décision R1). Aucun port publié.
+#
+# Posé par le déploiement dans /boot/config/coffre/portier (persistant ; /root est en mémoire).
+# Appelé par sshd en commande FORCÉE, une ligne par appareil dans authorized_keys de root :
+#
+#   restrict,command="bash /boot/config/coffre/portier mac-mini" ssh-ed25519 AAAA… coffre-mac-mini
+#
+#   ⚠ « bash » est OBLIGATOIRE : /boot est un vfat monté fmask=0177 (mesuré le 2026-09-27) —
+#     aucun fichier n'y porte le bit d'exécution, `command="/boot/config/coffre/portier …"` seul
+#     échouerait en « Permission denied ».
+#
+# Le client ne choisit que SSH_ORIGINAL_COMMAND et l'entrée standard. Admis, et RIEN d'autre :
+#
+#   git-upload-pack '/coffre/depot.git'
+#       → git -c safe.directory=<dépôt> upload-pack <dépôt> : LECTURE seule. Le chemin annoncé
+#         ne sert pas à trouver le dépôt (le portier sert LE dépôt) ; tout autre chemin est refusé.
+#         Seulement pour un appareil ACTIF de config/appareils.json, et, dans le format 2 (API § 7),
+#         qui porte une capacité `lire:*` : upload-pack ne passe pas par le service (qui refuse
+#         lui-même l'API d'un appareil retiré, 403), c'est donc ici qu'un appareil retiré ou sans
+#         droit de lecture perd le dépôt (revue Codex du 2026-09-28). Illisible ⇒ refus.
+#   api <MÉTHODE> <route>, pour exactement :
+#       GET /v1/etat · GET /v1/journal[?depuis=…] · PUT|DELETE /v1/entrees/<magasin>/<id>
+#       · POST /v1/lots        (magasin ∈ perso|infra|serveur, id = 32 hex : une route porte
+#                               une forme close, jamais un texte libre du client)
+#       → l'entrée standard (JSON, bornée à 16 Mio + 1 octet : la borne est JUGÉE par le
+#         service, qui répond 413 / lot_invalide ; le portier ne lit jamais sans borne) est
+#         relayée au socket du service, avec `X-Coffre-Appareil: <appareil>` POSÉ ICI. Le client
+#         n'envoie aucun en-tête : il ne peut pas choisir son appareil.
+#
+# Sortie de `api` : UNE ligne `{"statut": <code HTTP>, "corps": <JSON>}` sur stdout.
+# Codes de sortie :
+#   0   relais abouti, quel que soit le code HTTP
+#   75  socket injoignable : RIEN n'a été envoyé (curl n'a pas pu se connecter)
+#   76  issue INCONNUE : la requête est partie, la réponse manque (coupure, délai). ⚠ Pas dans
+#       API.md § 1, qui ne dit que 0/75/77 : le confondre avec 75 ferait croire « rien envoyé »
+#       quand une écriture a pu avoir lieu (R17 : des codes qui ne mentent pas). La CLI le lit
+#       comme l'issue inconnue (son code 5 : relire).
+#   77  commande refusée (message sur stderr) — dont git-receive-pack, tout autre chemin, toute
+#       autre commande, une session interactive, un nom d'appareil hors forme.
+#
+# Réglage pour les BANCS seulement : COFFRE_PORTIER_RACINE (défaut /mnt/cache/appdata/coffre).
+# sshd ne transmet aucune variable du client ici (aucun AcceptEnv sur le serveur, mesuré), et
+# `restrict` coupe le reste : le client ne peut pas la poser.
+# Compatible bash 3.2 (les bancs, sur le Mac) et bash 5 (le serveur).
+# ═══════════════════════════════════════════════════════════════════════════════════════
+set -u
+umask 077
+export PATH=/usr/local/bin:/usr/bin:/bin
+export LC_ALL=C
+
+RACINE="${COFFRE_PORTIER_RACINE:-/mnt/cache/appdata/coffre}"
+DEPOT="$RACINE/depot.git"
+SOCKET="$RACINE/run/api.sock"
+LIMITE=$((16 * 1024 * 1024))
+APPAREIL="${1:-}"
+COMMANDE="${SSH_ORIGINAL_COMMAND-__absente__}"
+
+refuser() { printf 'portier : %s — refusé\n' "$*" >&2; exit 77; }
+
+[ $# -eq 1 ] || refuser "un seul argument attendu (le nom de l'appareil, dans authorized_keys)"
+[[ "$APPAREIL" =~ ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$ ]] || refuser "nom d'appareil hors forme"
+[ "$COMMANDE" != __absente__ ] || refuser "session interactive"
+
+# L'appareil peut-il LIRE le dépôt ? Lu dans config/appareils.json par python3 en mode isolé (-I :
+# ni variables PYTHON*, ni dossier utilisateur) ; tout défaut de lecture ou de forme vaut NON.
+#   · format 1 (sans clé « format », l'existant) : ACTIF suffit — un appareil actif a toutes les capacités ;
+#   · format 2 (API § 7.1) : ACTIF, fichier DÉRIVÉ par le synchroniseur (« genere_par »), ET au moins
+#     une capacité `lire:*` du jeu fermé. Une capacité absente n'est pas accordée.
+#   · tout autre format : NON.
+# Le magasin lu ne se contrôle pas ici : le dépôt est servi en entier, la séparation des magasins est
+# cryptographique (destinataires age, FORMAT § 2).
+appareil_peut_lire() {
+  python3 -I -c 'import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f)
+    fiche = d["appareils"][sys.argv[2]]
+    ok = fiche["actif"] is True
+    if "format" in d:
+        ok = (ok and type(d["format"]) is int and d["format"] == 2 and d["genere_par"] == "synchroniseur"
+              and any(c in ("lire:infra", "lire:perso", "lire:serveur") for c in fiche.get("capacites", [])))
+except Exception:
+    ok = False
+sys.exit(0 if ok else 1)' "$RACINE/config/appareils.json" "$APPAREIL" 2>/dev/null
+}
+
+if [ "$COMMANDE" = "git-upload-pack '/coffre/depot.git'" ]; then
+  appareil_peut_lire || refuser "appareil « $APPAREIL » inactif, inconnu ou sans capacité lire:* : lecture du dépôt refusée"
+  # Environnement reconstruit, aucune configuration système ni globale, aucun crochet. Le dépôt
+  # appartient à l'utilisateur du service, pas à root : `safe.directory` en ligne de commande
+  # (configuration PROTÉGÉE) lève le refus « dubious ownership » de git ≥ 2.45.1 pour CE chemin
+  # seulement. --strict : pas de repli vers <dépôt>/.git.
+  exec env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/ LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+    git -c safe.directory="$DEPOT" -c core.hooksPath=/dev/null upload-pack --strict --timeout=120 "$DEPOT"
+fi
+
+case "$COMMANDE" in
+  "api "*) ;;
+  git-receive-pack*|git\ receive-pack*) refuser "écriture git directe (receive-pack) : seul le service écrit" ;;
+  git-upload-pack*|git\ upload-pack*) refuser "chemin de dépôt non admis" ;;
+  *) refuser "commande non admise" ;;
+esac
+
+RESTE="${COMMANDE#api }"
+METHODE="${RESTE%% *}"
+ROUTE="${RESTE#* }"
+[ "$ROUTE" != "$RESTE" ] || refuser "api : méthode ET route attendues"
+RX_ENTREE='^/v1/entrees/(perso|infra|serveur)/[0-9a-f]{32}$'
+RX_JOURNAL='^/v1/journal(\?depuis=[0-9A-Za-z:.%+_-]{1,64})?$'
+case "$METHODE" in
+  GET) [ "$ROUTE" = /v1/etat ] || [[ "$ROUTE" =~ $RX_JOURNAL ]] || refuser "api : route GET non admise" ;;
+  PUT|DELETE) [[ "$ROUTE" =~ $RX_ENTREE ]] || refuser "api : route $METHODE non admise" ;;
+  POST) [ "$ROUTE" = /v1/lots ] || refuser "api : route POST non admise" ;;
+  *) refuser "api : méthode non admise" ;;
+esac
+
+FORMAT=$'\n%{http_code}'
+if [ "$METHODE" = GET ]; then
+  REPONSE="$(curl -sS --globoff --unix-socket "$SOCKET" --connect-timeout 5 --max-time 300 \
+               -H "X-Coffre-Appareil: $APPAREIL" -w "$FORMAT" "http://coffre$ROUTE" < /dev/null)"
+  CODE=$?
+else
+  REPONSE="$(head -c $((LIMITE + 1)) | curl -sS --globoff --unix-socket "$SOCKET" --connect-timeout 5 --max-time 300 \
+               -X "$METHODE" -H "X-Coffre-Appareil: $APPAREIL" -H "Content-Type: application/json" \
+               --data-binary @- -w "$FORMAT" "http://coffre$ROUTE")"
+  CODE=$?
+fi
+
+case "$CODE" in
+  0) ;;
+  # 7 : connexion refusée ou socket absent ; 6 : chemin de socket inutilisable (trop long).
+  # Dans les deux cas curl n'a RIEN envoyé (mesuré, curl 8.7 et 8.20).
+  6|7) printf 'portier : service injoignable (socket %s, curl %s) — rien n’a été envoyé\n' "$SOCKET" "$CODE" >&2; exit 75 ;;
+  *) printf 'portier : réponse perdue (curl %s) — la requête a pu être traitée : relire\n' "$CODE" >&2; exit 76 ;;
+esac
+
+STATUT="${REPONSE##*$'\n'}"
+CORPS="${REPONSE%$'\n'*}"
+[[ "$STATUT" =~ ^[1-5][0-9][0-9]$ ]] || { printf 'portier : statut illisible\n' >&2; exit 76; }
+if [ "$REPONSE" != "$STATUT" ] && [[ "$CORPS" == \{*\} ]] && [[ "$CORPS" != *$'\n'* ]]; then
+  printf '{"statut":%s,"corps":%s}\n' "$STATUT" "$CORPS"
+else
+  printf 'portier : corps de réponse non JSON (statut %s)\n' "$STATUT" >&2
+  printf '{"statut":%s,"corps":null}\n' "$STATUT"
+fi
+exit 0

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# crochet-borgmatic — le paquet git COHÉRENT que borgmatic sauvegarde (R9), et le gc programmé.
+#
+#   bash /boot/config/coffre/crochet-borgmatic        (posé là par le déploiement)
+#
+# CE QU'IL FAIT, DANS LE CONTENEUR `coffre` (docker exec, sous l'utilisateur du service) :
+#   1. `coffre-service gc`     — ramasse-miettes SOUS le verrou d'écriture, puis fsck complet
+#                                (gc.auto=0 ailleurs : c'est ici qu'il est programmé) ;
+#   2. `coffre-service bundle /coffre/sauvegarde/depot.bundle`
+#                              — `git bundle create --all` SOUS le verrou (aucun commit ne tombe
+#                                pendant), `git bundle verify`, tête contrôlée, posé par
+#                                renommage : un paquet raté ne remplace jamais le bon.
+# borgmatic sauvegarde `/mnt/user/appdata` tout entier (mesuré le 2026-09-27) : il emporte
+# `coffre/sauvegarde/depot.bundle`, cohérent, à côté du dépôt vivant qu'il lit sans verrou.
+#
+# ⚠ OÙ LE BRANCHER — ce n'est PAS un `before_backup` de borgmatic. Mesuré le 2026-09-27 :
+# borgmatic tourne DANS un conteneur (ghcr.io/borgmatic-collective/borgmatic), à 02:00, sans
+# docker.sock — ses crochets ne peuvent pas atteindre `docker exec`. Ce script tourne donc sur
+# l'HÔTE, programmé AVANT borgmatic : à 01:30 par deploy/cron/coffre-sauvegarde.cron, que le
+# déploiement pose dans /boot/config/plugins/dynamix/ (la table de cron du serveur est recomposée
+# de ces fichiers par update_cron). Ce dépôt n'édite pas la configuration de borgmatic.
+#
+# COMPTE RENDU : chaque nuit, quelle qu'en soit l'issue, `sonde-kuma sauvegarde <code> <message>`
+# (posée à côté) le dit au moniteur « Coffre · sauvegarde » d'Uptime Kuma, qui passe DOWN sur un
+# échec — et tout seul après 26 h sans nouvelles. Ce compte rendu ne change JAMAIS le code du
+# crochet : une sauvegarde réussie ne devient pas un échec parce que Kuma dort.
+#
+# Codes : 0 paquet frais posé (ou dépôt vide : rien à empaqueter) · 1 gc ou paquet refusé (le
+# paquet précédent RESTE, cohérent mais plus ancien) · 75 conteneur absent ou arrêté (rien n'a été
+# fait). Chaque étape est bornée (`timeout`) : un blocage ne se confond pas avec un travail en cours.
+# Réglages (bancs) : COFFRE_CONTENEUR (coffre), COFFRE_CROCHET_DELAI (600 s), et ceux de sonde-kuma.
+# ═══════════════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+# Le PATH hérité d'abord (celui des User Scripts ; les bancs y placent leur doublure de docker),
+# puis les dossiers standard, pour qu'un environnement de cron maigre trouve quand même docker.
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CONTENEUR="${COFFRE_CONTENEUR:-coffre}"
+DELAI="${COFFRE_CROCHET_DELAI:-600}"
+PAQUET=/coffre/sauvegarde/depot.bundle
+ICI="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+dire() { printf '%s coffre/crochet : %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+une_ligne() { printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+
+# finir <code> <message> — le compte rendu à Kuma, puis la sortie avec le code du CROCHET.
+finir() {
+  local code="$1" message="$2"
+  if [ -r "$ICI/sonde-kuma" ]; then
+    timeout 60 bash "$ICI/sonde-kuma" sauvegarde "$code" "$message" \
+      || dire "compte rendu à Kuma non remis (code $?) — la nuit reste celle dite ci-dessus"
+  else
+    dire "sonde-kuma absente à côté du crochet ($ICI) — aucun compte rendu à Kuma"
+  fi
+  exit "$code"
+}
+
+ETAT="$(docker inspect --format '{{.State.Running}}' "$CONTENEUR" 2>/dev/null)"
+if [ "$ETAT" != "true" ]; then
+  dire "conteneur « $CONTENEUR » absent ou arrêté (« ${ETAT:-introuvable} ») — AUCUN paquet neuf ; le précédent reste"
+  finir 75 "conteneur « $CONTENEUR » absent ou arrêté — aucun paquet neuf, le précédent reste"
+fi
+
+if ! SORTIE="$(timeout "$DELAI" docker exec "$CONTENEUR" coffre-service gc 2>&1)"; then
+  dire "gc refusé ou en échec — le paquet n'est PAS refait sur un dépôt que fsck n'a pas validé :"
+  printf '%s\n' "$SORTIE" | sed 's/^/    /'
+  finir 1 "gc refusé — paquet NON refait, le précédent reste : $(une_ligne "$SORTIE")"
+fi
+dire "gc : $SORTIE"
+
+if ! SORTIE="$(timeout "$DELAI" docker exec "$CONTENEUR" coffre-service bundle "$PAQUET" 2>&1)"; then
+  dire "paquet refusé ou en échec — le précédent RESTE (cohérent, plus ancien) :"
+  printf '%s\n' "$SORTIE" | sed 's/^/    /'
+  finir 1 "paquet refusé — le précédent reste : $(une_ligne "$SORTIE")"
+fi
+dire "paquet : $SORTIE"
+finir 0 "paquet : $(une_ligne "$SORTIE")"

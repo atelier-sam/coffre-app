@@ -1,0 +1,1080 @@
+#!/usr/bin/env python3
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# synchroniseur — dérive, du registre SIGNÉ, ce que l'hôte applique (API § 7.5, FORMAT § 11.3).
+#
+# Posé par le déploiement dans /boot/config/coffre/synchroniseur (persistant ; /boot est un vfat,
+# aucun bit d'exécution : on le lance par `python3 -I /boot/config/coffre/synchroniseur`).
+# Il lit `cles/registre.json` (+ `.sig`, `cles/autorites.json`) dans la branche `main` du dépôt,
+# vérifie la signature par `ssh-keygen -Y verify` (espace `coffre-registre`), puis DÉRIVE :
+#   · `config/appareils.json` au format 2 (ce que le service et le portier lisent) ;
+#   · le bloc `coffre` du fichier `authorized_keys` de root (une ligne par appareil ACTIF, à
+#     commande forcée sur le portier), délimité par deux marqueurs.
+# Il ne CRÉE ni ne DÉCIDE rien : un appareil n'existe que si une autorité l'a signé.
+#
+#   python3 -I synchroniseur                 appliquer (le filet de sécurité du cron, toutes les 5 min)
+#   python3 -I synchroniseur --a-blanc       RIEN n'est écrit : montre la différence (code 6 s'il y en a)
+#   python3 -I synchroniseur --verifier      RIEN n'est écrit : une ligne d'état, pour la sonde de Kuma
+#   (« rien écrit » : ni authorized_keys, ni appareils.json, ni .precedent. Seul le fichier de VERROU,
+#   vide, `synchroniseur.verrou` dans la racine du coffre, est créé s'il manque : tous les modes le
+#   prennent, pour qu'une lecture ne tombe pas au milieu d'une écriture.)
+#   python3 -I synchroniseur --migrer        la PREMIÈRE application (création du bloc) : voir ci-dessous
+#   python3 -I synchroniseur --silencieux    comme appliquer, sans rien dire quand il n'y a rien à dire (le cron)
+#   options : --garde NOM   l'appareil dont la ligne ne doit JAMAIS disparaître. Sans l'option (le cron) : la garde est
+#             l'invariant « au moins un appareil ACTIF porte lire:perso ET ecrire:perso » (revue AVAL R7 : plus de nom
+#             codé en dur, un Mac révoqué ne bloque plus toute révocation).
+#
+# DORMANT : tant que le dépôt n'a pas de `cles/registre.json`, il ne fait RIEN (code 0) — ni lecture
+# des clés de root au-delà de la détection d'un bloc, ni écriture. Si le registre disparaît alors que
+# l'hôte a déjà été synchronisé (appareils.json de format 2, ou bloc présent), c'est un recul ou un
+# dépôt abîmé : code 3, rien n'est changé.
+#
+# MIGRATION, À BLANC D'ABORD. Aujourd'hui les lignes `coffre-mac-mini` et `coffre-portable` vivent
+# HORS de tout bloc, posées par les déploiements précédents. À la première synchronisation, une ligne
+# hors bloc OCTET POUR OCTET identique à celle que le registre dérive pour un appareil actif est
+# REPRISE dans le bloc (pas de doublon, la révocation la retirera) ; toute autre ligne hors bloc n'est
+# JAMAIS touchée. Une ligne `coffre` hors bloc non reconnue reste, est signalée (code 7) : l'accès
+# qu'elle donne n'est pas géré par le registre. Parce que cette première écriture réécrit le fichier
+# de root, elle n'est PAS faite par le cron : sans bloc existant, l'application exige `--migrer`
+# (code 8 sinon), à lancer par un humain APRÈS avoir lu `--a-blanc`.
+#
+# GARDE « JAMAIS SE COUPER » (code 4, rien n'est changé) : l'un des appareils qui portent lire:perso ET
+# ecrire:perso doit être ACTIF dans le registre et sa ligne figurer dans le bloc dérivé (toujours : revue
+# AVAL 2, N7) ; `--garde NOM` y AJOUTE un appareil nommé, actif lui aussi, dont la ligne ne doit jamais
+# disparaître. Et chaque ligne hors bloc doit se retrouver dans le résultat, dans le même ordre, sauf
+# celles reprises dans le bloc ou retirées par révocation.
+# Le résultat est relu par un second chemin de code (analyser_cles) avant d'être écrit.
+#
+# ANTI-REJEU (code 3, revue AVAL R6) : la version du dernier registre appliqué est retenue HORS du dépôt
+# (`synchroniseur.version`, dans la racine du coffre) ; une version plus petite (un ancien registre et sa
+# signature, valides, remis dans `main`) ou une autre version de même numéro est refusée. Elle est écrite AVANT
+# les accès qu'elle couvre (R6b), et sans elle, un hôte qui a déjà appliqué un registre n'en accepte un autre que
+# s'il en DESCEND par la chaîne de transitions du dépôt. Une reprise du secours (portée limitée) est de plus
+# comparée au registre que l'hôte a appliqué, listes de destinataires comprises : elle ne peut rien ajouter
+# (FORMAT § 11.2, revue AVAL R3, R3b) ; les versions que le cron a manquées entre-temps sont rejouées depuis ce
+# registre appliqué, jamais crues sur parole (N1).
+#
+# ÉCRITURE : verrou ; état RÉEL du fichier relu juste avant (l'interface du serveur écrit aussi
+# authorized_keys : sondes P-1 § 3-4) ; fichier voisin temporaire (même dossier), éprouvé par
+# `ssh-keygen -l -f` ; ancien contenu copié en `.precedent` ; `rename` atomique ; relecture. Le
+# fichier écrit est celui que sshd lit : `/root/.ssh` est un lien vers `/boot/config/ssh/root`
+# (mesuré) — si les deux chemins cessent d'être le même fichier, REFUS (code 5), jamais deux écritures.
+#
+# Codes : 0 fait (dormant, à jour, appliqué, à blanc sans différence) · 3 registre présent mais non
+# vérifié, invalide ou en recul · 4 garde « jamais se couper » ou résultat invalide · 5 hôte inattendu
+# (dépôt illisible, chemins, bloc mal formé, fichier modifié pendant l'écriture, verrou) · 6 différence
+# (à blanc, vérifier) · 7 appliqué MAIS lignes coffre hors bloc non reconnues · 8 migration non faite
+# (`--migrer` absent) · 10 ssh-keygen absent ou inutilisable (REFUS, jamais « passe ») · 64 usage.
+#
+# Réglages pour les BANCS seulement (aucun n'est transmis par sshd ni par cron) : COFFRE_SYNC_RACINE
+# (/mnt/cache/appdata/coffre), COFFRE_SYNC_CLES (/boot/config/ssh/root/authorized_keys),
+# COFFRE_SYNC_CLES_VUES (/root/.ssh/authorized_keys), COFFRE_SYNC_PORTIER (/boot/config/coffre/portier),
+# COFFRE_SYNC_SSH_KEYGEN, COFFRE_SYNC_BORNE (secondes, 20), COFFRE_SYNC_ATTENTE_VERROU (secondes, 30).
+# Aucune valeur de secret n'est lue ni écrite ici : le registre ne porte que des clés PUBLIQUES.
+# Python 3.9+ (le serveur : 3.11). Pas de dépendance hors bibliothèque standard.
+# ═══════════════════════════════════════════════════════════════════════════════════════
+from __future__ import annotations
+
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# ── Formes fermées ────────────────────────────────────────────────────────────────────────
+# `fullmatch` partout : l'ancre `$` de Python accepte un saut de ligne final.
+RX_NOM_PORTIER = re.compile(r"[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?")   # celle du portier
+RX_NOM = re.compile(r"[a-z][a-z0-9-]{0,30}[a-z0-9]")                  # FORMAT § 11.2-3
+RX_CLE = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/=]+")
+RX_AGE = re.compile(r"age1[023456789acdefghjklmnpqrstuvwxyz]{58}")
+RX_SHA256 = re.compile(r"[0-9a-f]{64}")
+RX_SHA1 = re.compile(r"[0-9a-f]{40}")
+RX_CHEMIN = re.compile(r"/[A-Za-z0-9._/-]{1,200}")
+RX_TRANSITION = re.compile(r"cles/transitions/([1-9][0-9]{0,8})\.json")
+RX_LIGNE_COFFRE = re.compile(rb'command="bash [^"]*/portier ([a-z0-9][a-z0-9-]*)"')
+RESERVES = frozenset({"enrolement", "synchroniseur", "service", "secours", "autorite", "coffre", "root", "admin"})
+CAPACITES = ("autoriser", "ecrire:infra", "ecrire:perso", "ecrire:serveur", "journal",
+             "lire:infra", "lire:perso", "lire:serveur")
+CAPACITES_PERSO = ("ecrire:perso", "lire:perso")  # la garde « jamais se couper » par défaut (R7)
+TRANSITIONS = ("ajout", "reprise", "remplacer-autorite", "revocation", "rotation")
+ESPACE_REGISTRE = "coffre-registre"
+
+TAILLE_AUTORITES = 4 * 1024
+TAILLE_REGISTRE = 64 * 1024
+TAILLE_SIGNATURE = 16 * 1024
+TAILLE_TRANSITION = 16 * 1024
+TAILLE_CLES = 1024 * 1024
+TAILLE_LISTE = 64 * 1024
+MAX_APPAREILS = 32
+# Les trois listes de destinataires d'un état (FORMAT § 11.4 : `blobs`), celles qu'une reprise ne peut qu'amincir (R3b).
+LISTES = ("perso/.age-recipients", "infra/.age-recipients", "serveur/.age-recipients")
+# Combien de transitions manquées l'hôte rejoue d'un trait pour rattacher une reprise à ce qu'il a appliqué (N1). Le cron
+# passe toutes les 5 minutes : au-delà, l'hôte est resté longtemps éteint, et une publication de portée `*` le remet à jour.
+MAX_REJEU = 64
+
+DEBUT = b"# >>> coffre-synchroniseur : bloc derive du registre signe - NE PAS EDITER"
+FIN = b"# <<< coffre-synchroniseur"
+EN_TETE_REGISTRE = b"# registre sha256:"
+
+PATH_SUR = "/usr/local/bin:/usr/bin:/bin"
+
+
+class Sortie(Exception):
+    """Une issue qui n'est pas un succès : `code` est le code de sortie, `message` une ligne sans secret."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class Reglages:
+    def __init__(self, env: "os._Environ[str]", garde: str) -> None:
+        self.racine = env.get("COFFRE_SYNC_RACINE", "/mnt/cache/appdata/coffre")
+        self.cles = env.get("COFFRE_SYNC_CLES", "/boot/config/ssh/root/authorized_keys")
+        self.cles_vues = env.get("COFFRE_SYNC_CLES_VUES", "/root/.ssh/authorized_keys")
+        self.portier = env.get("COFFRE_SYNC_PORTIER", "/boot/config/coffre/portier")
+        self.ssh_keygen = env.get("COFFRE_SYNC_SSH_KEYGEN", "")
+        try:
+            self.borne = float(env.get("COFFRE_SYNC_BORNE", "20"))
+        except ValueError:
+            raise Sortie(64, "COFFRE_SYNC_BORNE : un nombre de secondes")
+        if not (0 < self.borne <= 600):
+            raise Sortie(64, "COFFRE_SYNC_BORNE : entre 0 et 600 secondes")
+        try:
+            self.attente_verrou = float(env.get("COFFRE_SYNC_ATTENTE_VERROU", "30"))
+        except ValueError:
+            raise Sortie(64, "COFFRE_SYNC_ATTENTE_VERROU : un nombre de secondes")
+        if not (0 <= self.attente_verrou <= 600):
+            raise Sortie(64, "COFFRE_SYNC_ATTENTE_VERROU : entre 0 et 600 secondes")
+        if not RX_CHEMIN.fullmatch(self.portier):
+            raise Sortie(64, "COFFRE_SYNC_PORTIER : un chemin absolu de forme simple")
+        if garde is not None and not RX_NOM_PORTIER.fullmatch(garde):
+            raise Sortie(64, "--garde : un nom d'appareil de la forme du portier")
+        # None (le défaut, et le cron) : l'INVARIANT « au moins un appareil actif porte lire:perso ET ecrire:perso » ;
+        # un nom (`--garde NOM`) : cet appareil précis, comme avant (revue AVAL R7).
+        self.garde = garde
+        self.depot = os.path.join(self.racine, "depot.git")
+        self.appareils = os.path.join(self.racine, "config", "appareils.json")
+        # La version du registre déjà appliquée (revue AVAL R6) : HORS du dépôt, donc hors de portée de qui y écrit.
+        self.version = os.path.join(self.racine, "synchroniseur.version")
+        self.verrou = os.path.join(self.racine, "synchroniseur.verrou")
+
+
+# ── Lecture du dépôt (git, lecture seule, environnement reconstruit) ───────────────────────
+def _git(reg: Reglages, args: List[str]) -> "subprocess.CompletedProcess[bytes]":
+    env = {"PATH": PATH_SUR, "HOME": "/", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    cmd = ["git", "-c", "safe.directory=" + reg.depot, "-c", "core.hooksPath=/dev/null", "--git-dir", reg.depot] + args
+    try:
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=reg.borne * 3)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Sortie(5, "git inutilisable pour lire le dépôt (%s)" % type(e).__name__)
+
+
+def lire_arbre_cles(reg: Reglages) -> Optional[Dict[str, Tuple[str, str]]]:
+    """`{chemin: (mode, sha de blob)}` des fichiers sous `cles/` de `refs/heads/main`, ou None si le dépôt n'a pas de `main`."""
+    r = _git(reg, ["rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}"])
+    if r.returncode == 1 and not r.stderr.strip():
+        return None
+    commit = r.stdout.decode("ascii", "replace").strip()
+    if r.returncode != 0 or not RX_SHA1.fullmatch(commit):
+        raise Sortie(5, "dépôt illisible (%s)" % r.stderr.decode("utf-8", "replace").strip()[:120])
+    r = _git(reg, ["ls-tree", "-r", "-z", commit, "--", "cles"])
+    if r.returncode != 0:
+        raise Sortie(5, "arbre du dépôt illisible (%s)" % r.stderr.decode("utf-8", "replace").strip()[:120])
+    arbre: Dict[str, Tuple[str, str]] = {}
+    for entree in r.stdout.split(b"\0"):
+        if not entree:
+            continue
+        try:
+            tete, chemin = entree.split(b"\t", 1)
+            mode, type_, sha = tete.decode("ascii").split(" ")
+            arbre[chemin.decode("utf-8")] = (mode, sha) if type_ == "blob" else ("", "")
+        except ValueError:
+            raise Sortie(5, "arbre du dépôt : une entrée illisible")
+    return arbre
+
+
+def lire_blob(reg: Reglages, arbre: Dict[str, Tuple[str, str]], chemin: str, plafond: int) -> bytes:
+    mode, sha = arbre[chemin]
+    if mode not in ("100644", "100755") or not RX_SHA1.fullmatch(sha):
+        raise Sortie(3, "%s n'est pas un fichier ordinaire du dépôt" % chemin)
+    return lire_objet(reg, sha, chemin, plafond)
+
+
+def lire_objet(reg: Reglages, sha: str, chemin: str, plafond: int) -> bytes:
+    """Les octets du blob `sha` (empreinte relue), plafonnés ; `chemin` ne sert qu'aux messages."""
+    if not RX_SHA1.fullmatch(sha):
+        raise Sortie(3, "%s : empreinte de blob hors forme" % chemin)
+    r = _git(reg, ["cat-file", "-s", sha])
+    taille = r.stdout.decode("ascii", "replace").strip()
+    if r.returncode != 0 or not taille.isdigit():
+        raise Sortie(5, "%s : taille illisible" % chemin)
+    if int(taille) > plafond:
+        raise Sortie(3, "%s : plus de %d octets" % (chemin, plafond))
+    r = _git(reg, ["cat-file", "blob", sha])
+    if r.returncode != 0:
+        raise Sortie(5, "%s : lecture impossible" % chemin)
+    if sha_blob(r.stdout) != sha:
+        raise Sortie(5, "%s : le contenu lu ne porte pas l'empreinte du dépôt" % chemin)
+    return r.stdout
+
+
+def sha_blob(octets: bytes) -> str:
+    """Empreinte de blob git (celle des épingles et des transitions, FORMAT § 11.4)."""
+    return hashlib.sha1(b"blob %d\0" % len(octets) + octets).hexdigest()
+
+
+# ── Lecture stricte des fichiers de l'arbre ─────────────────────────────────────────────────
+def _sans_doublon(paires: Sequence[Tuple[str, object]]) -> dict:
+    d: dict = {}
+    for k, v in paires:
+        if k in d:
+            raise ValueError("clé en double")
+        d[k] = v
+    return d
+
+
+def _refuser_constante(nom: str) -> None:
+    raise ValueError("constante JSON refusée : " + nom)
+
+
+def json_strict(octets: bytes, quoi: str) -> dict:
+    try:
+        d = json.loads(octets.decode("utf-8"), object_pairs_hook=_sans_doublon, parse_constant=_refuser_constante)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Sortie(3, "%s : JSON illisible ou clé en double" % quoi)
+    if not isinstance(d, dict):
+        raise Sortie(3, "%s : un objet JSON est attendu" % quoi)
+    return d
+
+
+def _entier(v: object) -> bool:
+    return type(v) is int  # un booléen n'est pas un entier ici
+
+
+def _trie_unique(valeurs: object, ensemble: Sequence[str]) -> bool:
+    return (isinstance(valeurs, list) and all(isinstance(x, str) for x in valeurs) and valeurs == sorted(set(valeurs))
+            and all(x in ensemble for x in valeurs))
+
+
+def analyser_autorites(octets: bytes) -> List[dict]:
+    d = json_strict(octets, "cles/autorites.json")
+    if set(d) != {"format", "autorites"} or not _entier(d["format"]) or d["format"] != 1:
+        raise Sortie(3, "cles/autorites.json : clés fermées {format: 1, autorites}")
+    liste = d["autorites"]
+    if not isinstance(liste, list) or not liste:
+        raise Sortie(3, "cles/autorites.json : la liste des autorités ne peut pas être vide")
+    vus = set()
+    for a in liste:
+        if (not isinstance(a, dict) or set(a) != {"nom", "cle", "portee"} or not isinstance(a["nom"], str)
+                or not RX_NOM.fullmatch(a["nom"]) or a["nom"] in vus
+                or not isinstance(a["cle"], str) or not RX_CLE.fullmatch(a["cle"])):
+            raise Sortie(3, "cles/autorites.json : une autorité hors forme, ou un nom en double")
+        vus.add(a["nom"])
+        if a["portee"] != "*" and not (isinstance(a["portee"], list) and a["portee"] and _trie_unique(a["portee"], TRANSITIONS)):
+            raise Sortie(3, "cles/autorites.json : portée « * » ou tableau trié de types de transition")
+    return liste
+
+
+def analyser_registre(octets: bytes) -> dict:
+    d = json_strict(octets, "cles/registre.json")
+    if set(d) != {"format", "version", "precedent", "appareils"}:
+        raise Sortie(3, "cles/registre.json : clés fermées {format, version, precedent, appareils}")
+    if not _entier(d["format"]) or d["format"] != 1 or not _entier(d["version"]) or d["version"] < 1:
+        raise Sortie(3, "cles/registre.json : format 1 et version entière >= 1")
+    precedent = d["precedent"]
+    if (d["version"] == 1) != (precedent is None) or not (precedent is None or (isinstance(precedent, str) and RX_SHA256.fullmatch(precedent))):
+        raise Sortie(3, "cles/registre.json : « precedent » vaut null pour la version 1 et un sha256 sinon")
+    appareils = d["appareils"]
+    if not isinstance(appareils, dict) or len(appareils) > MAX_APPAREILS:
+        raise Sortie(3, "cles/registre.json : « appareils » est un objet de %d entrées au plus" % MAX_APPAREILS)
+    for nom, f in appareils.items():
+        if not RX_NOM.fullmatch(nom) or nom in RESERVES or not RX_NOM_PORTIER.fullmatch(nom):
+            raise Sortie(3, "cles/registre.json : nom d'appareil hors forme ou réservé")
+        if not isinstance(f, dict) or set(f) != {"ssh", "age", "capacites", "actif"}:
+            raise Sortie(3, "cles/registre.json : fiche de « %s » à clés fermées {ssh, age, capacites, actif}" % nom)
+        if not (isinstance(f["ssh"], str) and RX_CLE.fullmatch(f["ssh"])):
+            raise Sortie(3, "cles/registre.json : clé ssh de « %s » hors forme" % nom)
+        if not (isinstance(f["age"], str) and RX_AGE.fullmatch(f["age"])):
+            raise Sortie(3, "cles/registre.json : destinataire age de « %s » hors forme" % nom)
+        if not _trie_unique(f["capacites"], CAPACITES):
+            raise Sortie(3, "cles/registre.json : capacités de « %s » : tableau trié, sans doublon, du jeu fermé" % nom)
+        if not isinstance(f["actif"], bool):
+            raise Sortie(3, "cles/registre.json : « actif » de « %s » doit être un booléen" % nom)
+    return d
+
+
+# ── ssh-keygen : le SEUL vérificateur ───────────────────────────────────────────────────────
+def trouver_ssh_keygen(reg: Reglages) -> str:
+    chemin = reg.ssh_keygen or shutil.which("ssh-keygen", path=PATH_SUR)
+    if not chemin or not os.path.isfile(chemin) or not os.access(chemin, os.X_OK):
+        raise Sortie(10, "ssh-keygen introuvable : aucune signature ne peut être vérifiée, REFUS")
+    return chemin
+
+
+def _lancer(cmd: List[str], entree: bytes, borne: float, cwd: str) -> "subprocess.CompletedProcess[bytes]":
+    env = {"PATH": PATH_SUR, "LC_ALL": "C", "HOME": cwd}
+    try:
+        return subprocess.run(cmd, input=entree, capture_output=True, env=env, cwd=cwd, timeout=borne)
+    except subprocess.TimeoutExpired:
+        raise Sortie(10, "ssh-keygen n'a pas répondu en %g s : REFUS" % borne)
+    except OSError as e:
+        raise Sortie(10, "ssh-keygen inutilisable (%s) : REFUS" % type(e).__name__)
+
+
+def signature_valide(reg: Reglages, message: bytes, signature: bytes, nom: str, cle: str, espace: str) -> bool:
+    """Vrai si et seulement si `ssh-keygen -Y verify` atteste la signature ; faux si elle est fausse.
+    Un vérificateur absent, tué, trop lent, ou qui rend 0 sans l'attestation d'OpenSSH ⇒ Sortie(10)."""
+    chemin = trouver_ssh_keygen(reg)
+    dossier = tempfile.mkdtemp(prefix="coffre-sync-")
+    try:
+        f_sig = os.path.join(dossier, "signature")
+        f_signataires = os.path.join(dossier, "allowed_signers")
+        for f, contenu in ((f_sig, signature), (f_signataires, ('%s namespaces="%s" %s\n' % (nom, espace, cle)).encode("ascii"))):
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(contenu)
+        r = _lancer([chemin, "-Y", "verify", "-f", f_signataires, "-I", nom, "-n", espace, "-s", f_sig],
+                    message, reg.borne, dossier)
+    finally:
+        shutil.rmtree(dossier, ignore_errors=True)
+    if r.returncode in (126, 127) or r.returncode < 0:
+        raise Sortie(10, "ssh-keygen inutilisable (code %d) : REFUS" % r.returncode)
+    if r.returncode != 0:
+        return False
+    if not r.stdout.startswith(('Good "%s" signature for %s with ' % (espace, nom)).encode("ascii")):
+        raise Sortie(10, "ssh-keygen a rendu 0 sans l'attestation d'OpenSSH : REFUS")
+    return True
+
+
+def compter_cles(reg: Reglages, octets: bytes, chemin: Optional[str] = None) -> int:
+    """Nombre de clés que `ssh-keygen -l -f` lit dans ces octets (il SAUTE en silence une ligne illisible :
+    c'est la comparaison avec le nombre de lignes attendu qui détecte l'écart)."""
+    cmd_chemin = chemin
+    dossier = None
+    if cmd_chemin is None:
+        dossier = tempfile.mkdtemp(prefix="coffre-sync-")
+        cmd_chemin = os.path.join(dossier, "cles")
+        fd = os.open(cmd_chemin, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(octets)
+    try:
+        r = _lancer([trouver_ssh_keygen(reg), "-l", "-f", cmd_chemin], b"", reg.borne, tempfile.gettempdir())
+    finally:
+        if dossier:
+            shutil.rmtree(dossier, ignore_errors=True)
+    if r.returncode in (126, 127) or r.returncode < 0:
+        raise Sortie(10, "ssh-keygen inutilisable (code %d) : REFUS" % r.returncode)
+    if r.returncode != 0:
+        return 0
+    return len([l for l in r.stdout.split(b"\n") if l.strip()])
+
+
+# ── authorized_keys : analyse, dérivation, garde ────────────────────────────────────────────
+class Cles:
+    """Le fichier découpé : lignes AVANT le bloc, lignes du bloc (None s'il n'y en a pas), lignes APRÈS."""
+
+    def __init__(self, avant: List[bytes], bloc: Optional[List[bytes]], apres: List[bytes]) -> None:
+        self.avant, self.bloc, self.apres = avant, bloc, apres
+
+    def dehors(self) -> List[bytes]:
+        return self.avant + self.apres
+
+
+def analyser_cles(octets: bytes) -> Cles:
+    if b"\0" in octets or len(octets) > TAILLE_CLES:
+        raise Sortie(5, "authorized_keys : octet nul ou plus de %d octets" % TAILLE_CLES)
+    lignes = octets.split(b"\n")
+    if lignes and lignes[-1] == b"":
+        lignes.pop()
+    debuts = [i for i, l in enumerate(lignes) if l == DEBUT]
+    fins = [i for i, l in enumerate(lignes) if l == FIN]
+    if not debuts and not fins:
+        return Cles(lignes, None, [])
+    if len(debuts) != 1 or len(fins) != 1 or debuts[0] > fins[0]:
+        raise Sortie(5, "authorized_keys : bloc coffre mal formé (marqueurs en double, absents ou inversés) — rien n'est touché")
+    d, f = debuts[0], fins[0]
+    return Cles(lignes[:d], lignes[d + 1:f], lignes[f + 1:])
+
+
+def assembler(avant: List[bytes], bloc: List[bytes], apres: List[bytes]) -> bytes:
+    return b"\n".join(avant + [DEBUT] + bloc + [FIN] + apres) + b"\n"
+
+
+def ligne_acces(portier: str, nom: str, ssh: str) -> bytes:
+    """La ligne d'un appareil : commande FORCÉE sur le portier, `restrict`, commentaire dérivé du nom
+    (jamais un commentaire libre). Même forme que celles posées par les déploiements précédents."""
+    return ('restrict,command="bash %s %s" %s coffre-%s' % (portier, nom, ssh, nom)).encode("ascii")
+
+
+def est_ligne_de_cle(ligne: bytes) -> bool:
+    s = ligne.lstrip(b" \t")
+    return bool(s) and not s.startswith(b"#")
+
+
+class Plan:
+    pass
+
+
+def deriver(reg: Reglages, registre: dict, registre_octets: bytes, cles_octets: bytes, signataire: str) -> Plan:
+    """Tout ce que l'application écrirait, et les refus de la garde ; ne touche à rien."""
+    p = Plan()
+    p.registre_sha = hashlib.sha256(registre_octets).hexdigest()
+    p.version = registre["version"]
+    p.signataire = signataire
+    appareils = registre["appareils"]
+    nomme = None
+    if reg.garde is not None:
+        garde = appareils.get(reg.garde)
+        if garde is None or garde["actif"] is not True:
+            raise Sortie(4, "garde « jamais se couper » : l'appareil protégé « %s » n'est pas ACTIF dans le registre — rien n'est changé" % reg.garde)
+        nomme = ligne_acces(reg.portier, reg.garde, garde["ssh"])
+    # R7 : plus de nom codé en dur. Un Mac révoqué (volé) ne doit pas bloquer à jamais toute révocation : la garde est
+    # l'invariant du client (API § 7.6) — un appareil actif garde le perso en lecture ET en écriture — et NE tombe
+    # que si la révocation couperait le DERNIER. N7 : `--garde NOM` S'AJOUTE à l'invariant, il ne le remplace pas (un
+    # nom protégé qui ne garde pas le perso ne dispense pas de garder le perso).
+    gardes = sorted(n for n, f in appareils.items() if f["actif"] is True and set(CAPACITES_PERSO) <= set(f["capacites"]))
+    if not gardes:
+        raise Sortie(4, "garde « jamais se couper » : aucun appareil ACTIF du registre ne porte lire:perso ET ecrire:perso — rien n'est changé")
+
+    # appareils.json, format 2 : fermé par défaut, trié, canonique.
+    derive = {"format": 2, "genere_par": "synchroniseur", "registre": p.registre_sha,
+              "appareils": {n: {"actif": f["actif"], "capacites": list(f["capacites"])} for n, f in appareils.items()}}
+    p.appareils_octets = (json.dumps(derive, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+    # authorized_keys : les lignes de TOUS les appareils du registre (actifs : reprises ou posées ; retirés :
+    # une ligne hors bloc identique est retirée, sinon la révocation ne couperait rien).
+    lignes = {n: ligne_acces(reg.portier, n, f["ssh"]) for n, f in appareils.items()}
+    actives = [lignes[n] for n in sorted(appareils) if appareils[n]["actif"]]
+    revoquees = {lignes[n]: n for n in appareils if not appareils[n]["actif"]}
+    p.cles_actuelles = analyser_cles(cles_octets)
+    p.bloc_existant = p.cles_actuelles.bloc is not None
+    nouveau_bloc = [EN_TETE_REGISTRE + p.registre_sha.encode("ascii")] + actives
+    p.reprises: List[bytes] = []
+    p.retirees: List[Tuple[bytes, str]] = []
+    garder_avant: List[bytes] = []
+    garder_apres: List[bytes] = []
+    for cible, source in ((garder_avant, p.cles_actuelles.avant), (garder_apres, p.cles_actuelles.apres)):
+        for l in source:
+            if l in actives:
+                p.reprises.append(l)
+            elif l in revoquees:
+                p.retirees.append((l, revoquees[l]))
+            else:
+                cible.append(l)
+    # Sans bloc existant, `avant` porte tout le fichier et `apres` est vide : le bloc s'ajoute à la fin.
+    p.cles_octets = assembler(garder_avant, nouveau_bloc, garder_apres)
+    p.bloc = nouveau_bloc
+    p.actifs = len(actives)
+
+    # Lignes coffre hors bloc non reconnues : elles restent, et l'accès qu'elles donnent n'est pas géré.
+    p.orphelines = []
+    dehors_restant = garder_avant + garder_apres
+    for i, l in enumerate(dehors_restant):
+        m = RX_LIGNE_COFFRE.search(l)
+        if m:
+            p.orphelines.append(m.group(1).decode("ascii"))
+
+    # Garde : second chemin de code, sur les OCTETS qui seraient écrits.
+    verifier_resultat(reg, p, cles_octets, tuple(lignes[n] for n in gardes), nomme)
+    return p
+
+
+def verifier_resultat(reg: Reglages, p: Plan, avant: bytes, ligne_garde, ligne_nommee: Optional[bytes] = None) -> None:
+    """`ligne_garde` : la ligne d'UN appareil protégé (octets), ou celles de tous ceux qui satisfont l'invariant — il
+    suffit que l'une figure au bloc pour que l'accès de l'administrateur survive. `ligne_nommee` (`--garde NOM`, N7) : la
+    ligne de l'appareil NOMMÉ, qui doit figurer en plus."""
+    apres = analyser_cles(p.cles_octets)
+    if apres.bloc is None:
+        raise Sortie(4, "résultat sans bloc coffre — rien n'est changé")
+    lignes_garde = (ligne_garde,) if isinstance(ligne_garde, bytes) else tuple(ligne_garde)
+    if not any(l in apres.bloc for l in lignes_garde):
+        raise Sortie(4, "garde « jamais se couper » : la ligne de l'appareil qui garde le perso manque au bloc dérivé — rien n'est changé")
+    if ligne_nommee is not None and ligne_nommee not in apres.bloc:
+        raise Sortie(4, "garde « jamais se couper » : la ligne de « %s » manque au bloc dérivé — rien n'est changé" % reg.garde)
+    # Chaque ligne hors bloc d'AVANT se retrouve, dans le même ordre, dans le dehors d'APRÈS ; les seules
+    # absentes sont celles que le plan a reprises dans le bloc ou retirées par révocation.
+    permis = set(p.reprises) | {l for l, _ in p.retirees}
+    attendu = apres.dehors()
+    j = 0
+    for l in analyser_cles(avant).dehors():
+        if j < len(attendu) and attendu[j] == l:
+            j += 1
+        elif l not in permis:
+            raise Sortie(4, "garde « jamais se couper » : une ligne hors bloc ne se retrouve pas dans le résultat — rien n'est changé")
+    if j != len(attendu):
+        raise Sortie(4, "garde « jamais se couper » : le résultat porte hors bloc une ligne qui n'y était pas — rien n'est changé")
+    # Le bloc ne porte QUE les lignes dérivées.
+    if apres.bloc != p.bloc:
+        raise Sortie(4, "résultat : le bloc relu diffère du bloc dérivé — rien n'est changé")
+
+
+# ── Diff lisible (clés abrégées) ────────────────────────────────────────────────────────────
+def _abreger(ligne: str) -> str:
+    return re.sub(r"(ssh-ed25519|ecdsa-sha2-nistp256) ([A-Za-z0-9+/=]{12})[A-Za-z0-9+/=]*([A-Za-z0-9+/=]{6})",
+                  r"\1 \2…\3", ligne)
+
+
+def diff_texte(avant: bytes, apres: bytes, nom: str) -> List[str]:
+    a = [_abreger(l) for l in avant.decode("utf-8", "replace").splitlines()]
+    b = [_abreger(l) for l in apres.decode("utf-8", "replace").splitlines()]
+    return list(difflib.unified_diff(a, b, "%s (actuel)" % nom, "%s (dérivé)" % nom, lineterm="", n=1))
+
+
+# ── Lecture du registre signé ───────────────────────────────────────────────────────────────
+class Registre:
+    pass
+
+
+def octets_memoire(version: int, sha256_registre: str) -> bytes:
+    return (json.dumps({"format": 1, "registre": sha256_registre, "version": version}, sort_keys=True,
+                       separators=(",", ":")) + "\n").encode("ascii")
+
+
+def registre_applique(reg: Reglages) -> Optional[str]:
+    """SHA-256 des octets du registre que CET hôte a appliqué (`appareils.json` de format 2 le garde), ou None : hôte jamais
+    synchronisé, ou fichier d'avant le format 2."""
+    brut = _lire_fichier(reg.appareils, 1024 * 1024)
+    if brut is None:
+        return None
+    try:
+        connu = json_strict(brut, "appareils.json")
+    except Sortie:
+        return None
+    sha = connu.get("registre") if connu.get("format") == 2 else None
+    return sha if isinstance(sha, str) and RX_SHA256.fullmatch(sha) else None
+
+
+def controler_recul(reg: Reglages, arbre: Dict[str, Tuple[str, str]], registre: dict, registre_octets: bytes) -> None:
+    """Anti-rejeu (revue AVAL R6). Un ancien `registre.json` + `.sig` remis dans `main` portent une signature VALIDE : sans
+    mémoire, ils redonneraient `authorized_keys` et `actif:true` à un appareil révoqué. L'hôte retient (hors du dépôt, dans
+    `synchroniseur.version`) la version du dernier registre qu'il a appliqué : une version PLUS PETITE est un recul, la même
+    version d'autres octets une bifurcation — code 3, rien n'est changé, et la sonde de Kuma le dit à chaque passage.
+    Sans mémoire ET sans rien d'appliqué (première application) : rien à comparer, la version appliquée est retenue.
+    Sans mémoire MAIS avec un registre déjà appliqué (hôte d'avant ce garde, ou mémoire supprimée) : pas de passe libre
+    (R6b) — le registre du dépôt doit être celui que l'hôte a appliqué, ou en descendre par une chaîne de transitions."""
+    brut = _lire_fichier(reg.version, 4096)
+    if brut is None:
+        appliquee = registre_applique(reg)
+        if appliquee is not None and hashlib.sha256(registre_octets).hexdigest() != appliquee:
+            rattacher_a_l_applique(reg, arbre, appliquee, registre, registre_octets,
+                                   "recul possible : %s manque alors que cet hôte a déjà appliqué un registre, et " % reg.version)
+        return
+    try:
+        m = json_strict(brut, "synchroniseur.version")
+        version, sha = m["version"], m["registre"]
+        if set(m) != {"format", "registre", "version"} or m["format"] != 1 or not _entier(version) or version < 1 \
+                or not isinstance(sha, str) or not RX_SHA256.fullmatch(sha):
+            raise KeyError("forme")
+    except (Sortie, KeyError):
+        raise Sortie(3, "%s illisible : la version déjà appliquée est inconnue, rien n'est changé (le supprimer ne la rend qu'à un registre qui descend de celui appliqué)" % reg.version)
+    if registre["version"] < version:
+        raise Sortie(3, "recul : le dépôt présente le registre v%d alors que cet hôte a déjà appliqué la v%d — NON appliqué (un ancien registre remis en place ?)"
+                     % (registre["version"], version))
+    if registre["version"] == version and hashlib.sha256(registre_octets).hexdigest() != sha:
+        raise Sortie(3, "bifurcation : un autre registre v%d que celui que cet hôte a appliqué — NON appliqué" % version)
+
+
+def memoriser_version(reg: Reglages, p: "Plan") -> None:
+    """Retient la version APPLIQUÉE (après les écritures, ou quand l'hôte est déjà à jour)."""
+    octets = octets_memoire(p.version, p.registre_sha)
+    avant = _lire_fichier(reg.version, 4096)
+    if avant == octets:
+        return
+    e = Ecriture(os.path.realpath(reg.version), octets, avant, 4096, 0o600)
+    try:
+        e.preparer()
+        e.poser()
+    finally:
+        e.nettoyer()
+
+
+class Chaine:
+    """Ce qu'a prouvé le rattachement d'un registre à celui que l'hôte a appliqué (`rattacher_a_l_applique`)."""
+
+
+def _transition_numero(reg: Reglages, arbre: Dict[str, Tuple[str, str]], k: int, refus: str) -> Tuple[dict, bytes]:
+    chemin = "cles/transitions/%d.json" % k
+    if chemin not in arbre:
+        raise Sortie(3, refus + "%s manque : la chaîne de transitions est rompue" % chemin)
+    octets = lire_blob(reg, arbre, chemin, TAILLE_TRANSITION)
+    return json_strict(octets, chemin), octets
+
+
+def _etat_de_transition(t: dict, cote: str, refus: str) -> Tuple[str, Dict[str, str]]:
+    """(empreinte du registre, {liste: empreinte}) de l'état `avant` ou `apres` d'une transition (FORMAT § 11.4)."""
+    etat = t.get(cote)
+    sha = etat.get("registre") if isinstance(etat, dict) else None
+    blobs = etat.get("blobs") if isinstance(etat, dict) else None
+    if not isinstance(sha, str) or not RX_SHA1.fullmatch(sha):
+        raise Sortie(3, refus + "la transition ne désigne pas son registre « %s »" % cote)
+    listes: Dict[str, str] = {}
+    for chemin in LISTES:
+        liste = blobs.get(chemin) if isinstance(blobs, dict) else None
+        if not isinstance(liste, str) or not RX_SHA1.fullmatch(liste):
+            raise Sortie(3, refus + "la transition ne désigne pas %s dans son état « %s »" % (chemin, cote))
+        listes[chemin] = liste
+    return sha, listes
+
+
+def destinataires(reg: Reglages, sha: str, chemin: str) -> frozenset:
+    """Les destinataires age d'une liste (format de `age -R` : un par ligne, `#` et lignes vides ignorés), comme le client."""
+    texte = lire_objet(reg, sha, chemin, TAILLE_LISTE).decode("utf-8", "replace")
+    sortie = set()
+    for ligne in texte.splitlines():
+        s = ligne.strip()
+        if not s or s.startswith("#"):
+            continue
+        if not RX_AGE.fullmatch(s):
+            raise Sortie(3, "%s : une ligne n'est pas un destinataire age" % chemin)
+        sortie.add(s)
+    if not sortie:
+        raise Sortie(3, "%s : liste de destinataires vide" % chemin)
+    return frozenset(sortie)
+
+
+def rattacher_a_l_applique(reg: Reglages, arbre: Dict[str, Tuple[str, str]], appliquee: str, registre: dict,
+                           registre_octets: bytes, refus: str) -> Chaine:
+    """Rejoue, de la dernière transition du dépôt vers l'arrière, les états INTERMÉDIAIRES que l'hôte n'a pas vus (le cron
+    est passé avant la v2, pas après : revue AVAL 2, N1) jusqu'à celui dont les octets portent l'empreinte du registre
+    APPLIQUÉ par cet hôte, la seule chose qu'il tienne de lui-même. Chaque pas doit se raccorder au suivant : la
+    transition d'avant porte l'état APRÈS qu'annonce celle d'après, son `precedent` est le SHA-256 de ses octets, et
+    chaque registre est le suivant du précédent (`precedent`, `version` + 1). Ce que le rejeu ne fait PAS : juger la
+    signature d'un état intermédiaire — l'hôte n'a pas d'autorité à lui opposer. Il n'a donc pas à le croire :
+    l'appelant borne l'état FINAL contre l'état APPLIQUÉ, quoi qu'il y ait eu entre les deux.
+
+    Rend la `Chaine` : `avant` (le registre appliqué), `listes_avant` (les listes de destinataires de cet état) et
+    `listes_apres` (celles de l'état de la dernière transition). Une Sortie 3 si rien ne relie le dépôt à l'appliqué."""
+    numeros = sorted(int(m.group(1)) for c in arbre for m in [RX_TRANSITION.fullmatch(c)] if m)
+    if not numeros:
+        raise Sortie(3, refus + "aucune transition dans le dépôt pour rattacher ce registre à celui que cet hôte a appliqué")
+    k = numeros[-1]
+    t, octets_t = _transition_numero(reg, arbre, k, refus)
+    sha_tete, listes_apres = _etat_de_transition(t, "apres", refus)
+    if sha_tete != sha_blob(registre_octets):
+        raise Sortie(3, refus + "la dernière transition n'établit pas ce registre")
+    suivant = registre
+    for rejoue in range(MAX_REJEU + 1):
+        sha_avant, listes_avant = _etat_de_transition(t, "avant", refus)
+        octets_avant = lire_objet(reg, sha_avant, "registre précédent", TAILLE_REGISTRE)
+        empreinte_avant = hashlib.sha256(octets_avant).hexdigest()
+        avant = analyser_registre(octets_avant)
+        if suivant["precedent"] != empreinte_avant or suivant["version"] != avant["version"] + 1:
+            raise Sortie(3, refus + "le registre ne suit pas le précédent annoncé (`precedent`, `version`)")
+        if empreinte_avant == appliquee:
+            chaine = Chaine()
+            chaine.avant, chaine.listes_avant, chaine.listes_apres, chaine.rejouees = avant, listes_avant, listes_apres, rejoue
+            return chaine
+        # Un état que cet hôte n'a jamais appliqué : on remonte à la transition qui l'a produit.
+        k -= 1
+        if k < 1:
+            raise Sortie(3, refus + "le registre précédent annoncé n'est pas celui que cet hôte a appliqué, et aucune transition ne le précède")
+        precedente, octets_precedente = _transition_numero(reg, arbre, k, refus)
+        if (t.get("precedent") != hashlib.sha256(octets_precedente).hexdigest()
+                or precedente.get("apres") != t.get("avant")):
+            raise Sortie(3, refus + "la transition %d ne se raccorde pas à la %d : le registre précédent annoncé n'est pas celui que cet hôte a appliqué" % (k + 1, k))
+        t, suivant = precedente, avant
+    raise Sortie(3, refus + "plus de %d transitions entre le registre que cet hôte a appliqué et celui du dépôt" % MAX_REJEU)
+
+
+def borner_reprise(reg: Reglages, arbre: Dict[str, Tuple[str, str]], registre: dict, registre_octets: bytes, signataire: str) -> None:
+    """FORMAT § 11.2 : « le secours ne peut ni ajouter un appareil ni ajouter un destinataire ». Une `reprise` signée par
+    une autorité de portée limitée ne fait donc RIEN GAGNER (revue AVAL R3, R3b) : tout appareil actif du nouveau
+    registre est actif dans le précédent, avec les MÊMES clés ssh et age et des capacités qui n'en dépassent aucune, et
+    chaque liste de destinataires est incluse dans celle d'avant.
+
+    « Précédent » = le registre que CET HÔTE a déjà appliqué (`appareils.json` en garde l'empreinte SHA-256, vérifiée
+    quand il l'a appliqué). Si le cron a manqué des versions entre-temps, la reprise est rattachée à lui par le rejeu des
+    transitions intermédiaires (N1 : sinon elle serait refusée à chaque passage et les droits de l'ancien état,
+    appareil révoqué compris, resteraient ouverts) ; l'état final est borné contre l'APPLIQUÉ, jamais contre un état
+    intermédiaire que l'hôte ne peut pas juger. Sans état appliqué (hôte jamais synchronisé, ou format ancien), ou sans
+    chaîne qui y mène, il n'y a pas de précédent VÉRIFIÉ : refus — jamais « on croit la transition ». Un registre déjà
+    appliqué (le cron repasse) n'a rien à prouver de plus."""
+    ici = hashlib.sha256(registre_octets).hexdigest()
+    appliquee = registre_applique(reg)
+    if appliquee == ici:
+        return
+    refus = "registre signé par « %s » (portée limitée) : reprise NON appliquée — " % signataire
+    if appliquee is None:
+        raise Sortie(3, refus + "aucun registre précédent appliqué par cet hôte pour la comparer (FORMAT § 11.2)")
+    chaine = rattacher_a_l_applique(reg, arbre, appliquee, registre, registre_octets, refus)
+    avant_registre = chaine.avant
+    for nom, f in registre["appareils"].items():
+        if f["actif"] is not True:
+            continue
+        ancien = avant_registre["appareils"].get(nom)
+        if (ancien is None or ancien["actif"] is not True or ancien["ssh"] != f["ssh"] or ancien["age"] != f["age"]
+                or not set(f["capacites"]) <= set(ancien["capacites"])):
+            raise Sortie(3, refus + "« %s » y gagne un accès (appareil, clé ou capacité de plus) : le secours ne peut rien ajouter (FORMAT § 11.2)" % nom)
+    for chemin in LISTES:
+        if not destinataires(reg, chaine.listes_apres[chemin], chemin) <= destinataires(reg, chaine.listes_avant[chemin], chemin):
+            raise Sortie(3, refus + "la liste %s y gagne un destinataire : le secours ne peut rien ajouter (FORMAT § 11.2)" % chemin)
+
+
+def charger_registre(reg: Reglages) -> Optional[Registre]:
+    """None si le dépôt n'a pas de registre (dormant). Sinon le registre VÉRIFIÉ, ou une Sortie."""
+    arbre = lire_arbre_cles(reg)
+    if arbre is None or "cles/registre.json" not in arbre:
+        return None
+    for chemin in ("cles/registre.json.sig", "cles/autorites.json"):
+        if chemin not in arbre:
+            raise Sortie(3, "%s manque alors que cles/registre.json existe — registre NON appliqué" % chemin)
+    registre_octets = lire_blob(reg, arbre, "cles/registre.json", TAILLE_REGISTRE)
+    signature = lire_blob(reg, arbre, "cles/registre.json.sig", TAILLE_SIGNATURE)
+    autorites = analyser_autorites(lire_blob(reg, arbre, "cles/autorites.json", TAILLE_AUTORITES))
+    registre = analyser_registre(registre_octets)
+    signataire = None
+    for a in autorites:
+        if signature_valide(reg, registre_octets, signature, a["nom"], a["cle"], ESPACE_REGISTRE):
+            signataire = a
+            break
+    if signataire is None:
+        raise Sortie(3, "cles/registre.json n'est signé par aucune des %d autorité(s) — registre NON appliqué" % len(autorites))
+    if signataire["portee"] != "*":
+        # Portée limitée (le secours) : le registre n'est appliqué que sous « reprise », et seulement s'il EST celui
+        # que cette transition annonce. Le secours ne peut donc pas ajouter un appareil par le registre.
+        numeros = sorted(int(m.group(1)) for c in arbre for m in [RX_TRANSITION.fullmatch(c)] if m)
+        if not numeros:
+            raise Sortie(3, "registre signé par « %s » (portée limitée) sans aucune transition — NON appliqué" % signataire["nom"])
+        chemin = "cles/transitions/%d.json" % numeros[-1]
+        transition = json_strict(lire_blob(reg, arbre, chemin, TAILLE_TRANSITION), chemin)
+        apres = transition.get("apres")
+        if (transition.get("type") != "reprise" or not isinstance(apres, dict)
+                or apres.get("registre") != sha_blob(registre_octets)):
+            raise Sortie(3, "registre signé par « %s » (portée limitée) hors reprise, ou différent de celui de la dernière transition — NON appliqué" % signataire["nom"])
+        borner_reprise(reg, arbre, registre, registre_octets, signataire["nom"])
+    controler_recul(reg, arbre, registre, registre_octets)
+    r = Registre()
+    r.octets, r.registre, r.signataire = registre_octets, registre, signataire["nom"]
+    return r
+
+
+# ── Écriture atomique ───────────────────────────────────────────────────────────────────────
+def _lire_fichier(chemin: str, plafond: int) -> Optional[bytes]:
+    try:
+        with open(chemin, "rb") as f:
+            octets = f.read(plafond + 1)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise Sortie(5, "%s illisible (%s)" % (chemin, type(e).__name__))
+    if len(octets) > plafond:
+        raise Sortie(5, "%s : plus de %d octets" % (chemin, plafond))
+    return octets
+
+
+def _fsync_dossier(dossier: str) -> None:
+    try:
+        fd = os.open(dossier, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass  # meilleur effort : un vfat ou un système de fichiers qui refuse l'fsync d'un dossier
+
+
+class Ecriture:
+    """Un fichier à remplacer, en deux temps : `preparer` (fichier voisin dans le MÊME dossier, éprouvé) puis
+    `poser` (état RÉEL relu, `.precedent`, rename atomique, relecture). Rien n'est posé tant que TOUTES les
+    écritures n'ont pas été préparées : un fichier refusé n'en laisse pas un autre à moitié appliqué."""
+
+    def __init__(self, cible: str, octets: bytes, attendu_avant: Optional[bytes], plafond: int, mode: int,
+                 valider=None, precedent: bool = False, proprietaire: Optional[Tuple[int, int]] = None) -> None:
+        self.cible, self.octets, self.attendu_avant, self.plafond = cible, octets, attendu_avant, plafond
+        self.mode, self.valider, self.precedent, self.proprietaire = mode, valider, precedent, proprietaire
+        self.dossier = os.path.dirname(cible)
+        self.temporaire = os.path.join(self.dossier, ".%s.synchroniseur-%d" % (os.path.basename(cible), os.getpid()))
+
+    def preparer(self) -> None:
+        fd = os.open(self.temporaire, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(self.octets)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(self.temporaire, self.mode)
+        if self.proprietaire is not None and os.geteuid() == 0:
+            os.chown(self.temporaire, self.proprietaire[0], self.proprietaire[1])
+        if self.valider is not None:
+            self.valider(self.temporaire)
+
+    def poser(self) -> None:
+        nom = os.path.basename(self.cible)
+        if _lire_fichier(self.cible, self.plafond) != self.attendu_avant:
+            raise Sortie(5, "%s a changé pendant la préparation (une autre écriture, l'interface d'administration de l'hôte par exemple) — rien n'est écrit, relancer" % nom)
+        if self.precedent and self.attendu_avant is not None:
+            p_tmp = self.temporaire + ".precedent"
+            fd = os.open(p_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(self.attendu_avant)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(p_tmp, self.cible + ".precedent")
+        os.replace(self.temporaire, self.cible)
+        _fsync_dossier(self.dossier)
+        if _lire_fichier(self.cible, self.plafond) != self.octets:
+            raise Sortie(5, "%s relu : différent de ce qui vient d'être écrit (une écriture concurrente ?)" % nom)
+
+    def nettoyer(self) -> None:
+        for t in (self.temporaire, self.temporaire + ".precedent"):
+            try:
+                os.unlink(t)
+            except FileNotFoundError:
+                pass
+
+
+# ── Les trois temps ─────────────────────────────────────────────────────────────────────────
+def verrouiller(reg: Reglages):
+    try:
+        fd = os.open(reg.verrou, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise Sortie(5, "verrou impossible (%s)" % type(e).__name__)
+    fin = time.time() + reg.attente_verrou
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError:
+            if time.time() > fin:
+                os.close(fd)
+                raise Sortie(5, "un autre synchroniseur travaille depuis plus de %g s — relancer" % reg.attente_verrou)
+            time.sleep(0.1)
+
+
+def controler_chemins(reg: Reglages) -> None:
+    """Le fichier que sshd lit est celui qu'on écrit. Mesuré (P-1) : /root/.ssh est un lien vers /boot/config/ssh/root.
+    Si ce n'est plus le cas, on ne sait pas quelle copie fait foi : REFUS, jamais deux écritures."""
+    if not (os.path.isfile(reg.cles) and os.path.isfile(reg.cles_vues)):
+        raise Sortie(5, "authorized_keys introuvable (%s ou %s) : l'hôte n'a pas la disposition mesurée — rien n'est touché" % (reg.cles, reg.cles_vues))
+    # Même chemin RÉSOLU, pas seulement même fichier : deux liens en dur sont « le même fichier » mais un rename
+    # remplacerait l'un et laisserait l'autre, que sshd lirait peut-être.
+    if os.path.realpath(reg.cles) != os.path.realpath(reg.cles_vues):
+        raise Sortie(5, "%s et %s ne se résolvent plus au même fichier : l'hôte n'a pas la disposition mesurée — rien n'est touché" % (reg.cles, reg.cles_vues))
+
+
+def signes_d_activation(reg: Reglages) -> Optional[str]:
+    """Pourquoi un dépôt SANS registre n'est pourtant pas dormant : l'hôte a déjà été synchronisé."""
+    brut = _lire_fichier(reg.appareils, 1024 * 1024)
+    if brut is not None:
+        try:
+            d = json.loads(brut.decode("utf-8"))
+            if isinstance(d, dict) and d.get("format") == 2:
+                return "appareils.json est de format 2"
+        except (UnicodeDecodeError, ValueError):
+            pass
+    cles = _lire_fichier(reg.cles, TAILLE_CLES)
+    if cles is not None and (DEBUT in cles.split(b"\n") or FIN in cles.split(b"\n")):
+        return "authorized_keys porte un bloc coffre"
+    return None
+
+
+def calculer(reg: Reglages) -> Optional[Plan]:
+    chargé = charger_registre(reg)
+    if chargé is None:
+        signe = signes_d_activation(reg)
+        if signe:
+            raise Sortie(3, "plus de registre dans le dépôt alors que l'hôte a été synchronisé (%s) : recul ou dépôt abîmé — rien n'est changé" % signe)
+        return None
+    controler_chemins(reg)
+    cles = _lire_fichier(reg.cles, TAILLE_CLES)
+    if cles is None:
+        raise Sortie(5, "%s absent : on ne crée pas le fichier de clés de root — rien n'est touché" % reg.cles)
+    p = deriver(reg, chargé.registre, chargé.octets, cles, chargé.signataire)
+    p.cles_avant = cles
+    p.appareils_avant = _lire_fichier(reg.appareils, 1024 * 1024)
+    p.differences = []
+    if p.appareils_avant != p.appareils_octets:
+        p.differences.append("appareils.json")
+    if p.cles_avant != p.cles_octets:
+        p.differences.append("authorized_keys")
+    return p
+
+
+def resume(p: Plan) -> str:
+    return "registre v%d (signé par %s) · %d appareil(s) actif(s)" % (p.version, p.signataire, p.actifs)
+
+
+def lignes_orphelines(p: Plan) -> str:
+    return "ligne(s) coffre HORS bloc non reconnue(s) pour : %s — elles restent, leur accès n'est pas géré par le registre" % ", ".join(sorted(set(p.orphelines)))
+
+
+def mode_a_blanc(p: Optional[Plan]) -> int:
+    if p is None:
+        print("dormant : aucun registre dans le dépôt, rien à faire")
+        return 0
+    print("à blanc · %s · rien n'est écrit" % resume(p))
+    sortie = diff_texte(p.appareils_avant or b"", p.appareils_octets, "appareils.json") + diff_texte(p.cles_avant, p.cles_octets, "authorized_keys")
+    if not p.differences:
+        print("différence : aucune (l'hôte est déjà tel que le registre le dérive)")
+    else:
+        for l in sortie:
+            print(l)
+        print("à écrire : %s" % ", ".join(p.differences))
+        if p.reprises:
+            print("lignes reprises à l'identique dans le bloc : %d (même octets, même accès)" % len(p.reprises))
+        if p.retirees:
+            print("lignes retirées par révocation : %s" % ", ".join(n for _, n in p.retirees))
+        if not p.bloc_existant:
+            print("migration : le bloc n'existe pas encore — l'application exigera --migrer")
+    if p.orphelines:
+        print(lignes_orphelines(p))
+    return 6 if p.differences else (7 if p.orphelines else 0)
+
+
+def mode_verifier(p: Optional[Plan]) -> int:
+    if p is None:
+        print("dormant · aucun registre")
+        return 0
+    if not p.bloc_existant:
+        print("migration en attente · %s · aucun bloc coffre dans authorized_keys" % resume(p))
+        return 8
+    if p.differences:
+        print("dérive · %s · à synchroniser : %s" % (resume(p), ", ".join(p.differences)))
+        return 6
+    if p.orphelines:
+        print("à jour · %s · %s" % (resume(p), lignes_orphelines(p)))
+        return 7
+    print("à jour · %s" % resume(p))
+    return 0
+
+
+def appliquer(reg: Reglages, p: Optional[Plan], migrer: bool, silencieux: bool = False) -> int:
+    """`silencieux` (le cron) : rien sur la sortie quand il n'y a rien à dire — dormant ou à jour. L'anormal parle toujours."""
+    if p is None:
+        if not silencieux:
+            print("dormant : aucun registre dans le dépôt, rien à faire")
+        return 0
+    if not p.differences:
+        memoriser_version(reg, p)
+        if not silencieux or p.orphelines:
+            print("à jour · %s" % resume(p))
+        if p.orphelines:
+            print(lignes_orphelines(p))
+            return 7
+        return 0
+    if not p.bloc_existant and not migrer:
+        raise Sortie(8, "migration non faite : authorized_keys n'a pas encore de bloc coffre. Lire `--a-blanc`, puis relancer avec --migrer — rien n'est changé")
+    # appareils.json d'abord : ajouté, un appareil sans ligne ssh ne peut pas se connecter ; retiré, le service et le
+    # portier le refusent déjà. Les deux fichiers sont PRÉPARÉS (et éprouvés) avant que l'un soit posé.
+    ecritures: List[Ecriture] = []
+    if "appareils.json" in p.differences:
+        # Le service lit ce fichier en uid non-root : mode et propriétaire de l'existant sont CONSERVÉS.
+        mode, proprietaire = 0o644, None
+        try:
+            st = os.stat(reg.appareils)
+            mode, proprietaire = st.st_mode & 0o777, (st.st_uid, st.st_gid)
+        except FileNotFoundError:
+            pass
+        ecritures.append(Ecriture(os.path.realpath(reg.appareils), p.appareils_octets, p.appareils_avant, 1024 * 1024, mode,
+                                  proprietaire=proprietaire))
+    if "authorized_keys" in p.differences:
+        cles_du_bloc = [l for l in p.bloc if est_ligne_de_cle(l)]
+
+        def valider(temporaire: str) -> None:
+            # `ssh-keygen -l` SAUTE en silence une ligne qu'il ne lit pas : on compte. Les clés du bloc d'abord
+            # (une clé du registre mal formée est refusée ICI), puis le fichier entier contre ses deux parties.
+            n_bloc = compter_cles(reg, b"\n".join(cles_du_bloc) + b"\n")
+            if n_bloc != len(cles_du_bloc):
+                raise Sortie(4, "ssh-keygen ne lit que %d des %d clé(s) du bloc dérivé — rien n'est changé" % (n_bloc, len(cles_du_bloc)))
+            dehors = analyser_cles(p.cles_octets).dehors()
+            attendu = n_bloc + (compter_cles(reg, b"\n".join(dehors) + b"\n") if dehors else 0)
+            lues = compter_cles(reg, b"", chemin=temporaire)
+            if lues != attendu:
+                raise Sortie(4, "ssh-keygen lit %d clé(s) dans le fichier préparé, %d attendue(s) — rien n'est changé" % (lues, attendu))
+
+        ecritures.append(Ecriture(os.path.realpath(reg.cles), p.cles_octets, p.cles_avant, TAILLE_CLES, 0o600,
+                                  valider=valider, precedent=True))
+    posees: List[str] = []
+    try:
+        for e in ecritures:
+            e.preparer()
+        # R6b : la version est retenue AVANT d'exposer quoi que ce soit (rename atomique, comme le reste). Écrite après les
+        # accès, une coupure entre les deux laissait la mémoire à l'ancienne version alors que les accès de la nouvelle
+        # étaient posés : l'ancien registre, signature valide, repassait comme « la même version ». Avancée avant les accès,
+        # une écriture en échec laisse la mémoire en avance : le cron reprend le MÊME registre et finit le travail, et
+        # c'est le seul sens qui ne rouvre rien.
+        memoriser_version(reg, p)
+        for e in ecritures:
+            try:
+                e.poser()
+            except Sortie as s:
+                if posees:
+                    s.message += " (%s est DÉJÀ à jour, le reste non : relancer)" % ", ".join(posees)
+                raise
+            posees.append(os.path.basename(e.cible))
+    finally:
+        for e in ecritures:
+            e.nettoyer()
+    print("appliqué · %s · écrit : %s" % (resume(p), ", ".join(posees)))
+    if p.reprises:
+        print("lignes reprises à l'identique dans le bloc : %d" % len(p.reprises))
+    if p.retirees:
+        print("lignes retirées par révocation : %s" % ", ".join(n for _, n in p.retirees))
+    if p.orphelines:
+        print(lignes_orphelines(p))
+        return 7
+    return 0
+
+
+USAGE = "usage : synchroniseur [--a-blanc | --verifier] [--migrer] [--silencieux] [--garde NOM]"
+
+
+def lire_arguments(argv: List[str]) -> Tuple[str, bool, Optional[str], bool]:
+    mode, migrer, garde, silencieux = "appliquer", False, None, False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--a-blanc", "--verifier"):
+            if mode != "appliquer":
+                raise Sortie(64, USAGE)
+            mode = a[2:]
+        elif a == "--migrer":
+            migrer = True
+        elif a == "--silencieux":
+            silencieux = True
+        elif a == "--garde" and i + 1 < len(argv):
+            garde = argv[i + 1]
+            i += 1
+        else:
+            raise Sortie(64, USAGE)
+        i += 1
+    if (migrer or silencieux) and mode != "appliquer":
+        raise Sortie(64, "--migrer et --silencieux ne se combinent pas avec --a-blanc ni --verifier")
+    return mode, migrer, garde, silencieux
+
+
+def principal(argv: List[str], env) -> int:
+    mode, migrer, garde, silencieux = lire_arguments(argv)
+    reg = Reglages(env, garde)
+    os.umask(0o077)
+    fd = verrouiller(reg)
+    try:
+        p = calculer(reg)
+        if mode == "a-blanc":
+            return mode_a_blanc(p)
+        if mode == "verifier":
+            return mode_verifier(p)
+        return appliquer(reg, p, migrer, silencieux)
+    finally:
+        os.close(fd)
+
+
+def main() -> None:
+    try:
+        code = principal(sys.argv[1:], os.environ)
+    except Sortie as s:
+        print("synchroniseur : %s (code %d)" % (s.message, s.code), file=sys.stderr)
+        code = s.code
+    sys.stdout.flush()
+    sys.exit(code)
+
+
+if __name__ == "__main__":
+    main()

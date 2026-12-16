@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# sonde-kuma — le coffre rend compte à Uptime Kuma (moniteurs « push »).
+#
+#   bash /boot/config/coffre/sonde-kuma service
+#       la santé du conteneur `coffre` (son HEALTHCHECK, `coffre-service sonde`, toutes les
+#       30 s) poussée au moniteur « Coffre · service ». Programmée toutes les 5 min
+#       (deploy/cron/coffre-sonde.cron). Ce qu'en fait Kuma 1.23 (lu dans sa source,
+#       server/routers/api-router.js et server/model/monitor.js, le 2026-09-28) : un « down »
+#       POUSSÉ est DOWN tout de suite, aucun nouvel essai ne s'y applique ; un SILENCE de plus
+#       de 6 min passe PENDING, puis DOWN au silence suivant (maxretries 1). Si la sonde tombe
+#       dans la bascule d'un déploiement (une trentaine de secondes), Kuma garde UN battement
+#       DOWN « santé starting » : c'est vrai, le service ne servait pas pendant ces secondes.
+#   bash /boot/config/coffre/sonde-kuma sauvegarde <code du crochet> <message>
+#       appelée par crochet-borgmatic à la fin de CHAQUE nuit, quelle qu'en soit l'issue :
+#       0 ⇒ up, tout autre code ⇒ down, au moniteur « Coffre · sauvegarde ». Kuma attend 26 h :
+#       une nuit sans compte rendu (cron perdu, hôte éteint, crochet tué) le fait passer DOWN
+#       tout seul.
+#   bash /boot/config/coffre/sonde-kuma synchroniseur
+#       l'état du synchroniseur (deploy/synchroniseur --verifier : LECTURE SEULE, rien n'est écrit)
+#       poussé au moniteur « Coffre · synchroniseur », juste après chaque passage du synchroniseur
+#       (deploy/cron/coffre-synchroniseur.cron). Code 0 du synchroniseur (dormant ou à jour) ⇒ up ;
+#       tout autre code (registre non vérifié, garde, hôte inattendu, dérive, ligne coffre hors bloc,
+#       migration non faite, ssh-keygen inutilisable) ou un silence de plus de COFFRE_SYNC_DELAI ⇒
+#       down, avec la ligne d'état du synchroniseur dans le message. Le moniteur est créé par l'utilisateur
+#       dans Kuma (type « push », intervalle 6 min) ; sans son jeton (`kuma-synchroniseur.jeton`),
+#       RIEN ne part (78) et le journal du cron le dit.
+#
+# POURQUOI une poussée et pas une sonde de Kuma : le service n'a ni port ni réseau
+# (`network_mode: none`), et Kuma n'a pas docker.sock (mesuré le 2026-09-28). Seul l'hôte voit
+# la santé du conteneur ; c'est donc lui qui la dit.
+#
+# Le JETON de poussée n'apparaît dans AUCUN argument de commande (règle de l'utilisateur : `ps` le
+# lirait). Il est lu par `read` (commande interne de bash) dans
+# `<jetons>/kuma-<moniteur>.jeton` (root, 0600 : la clé vfat de /boot est montée fmask=0177),
+# et n'entre que dans l'URL que curl lit sur son ENTRÉE STANDARD (`--config -`, écrite par
+# `printf`, commande interne elle aussi). Toute sortie est masquée par la VALEUR du jeton, pas
+# par un motif : ce que curl ou Kuma renverraient ne peut pas le trahir.
+#
+# Silencieuse quand tout va bien (Kuma garde l'historique des battements) : le journal du cron
+# ne dit que l'anormal.
+#
+# Codes : 0 rendu (Kuma a répondu {"ok":true}) · 64 usage ou réglage · 75 Kuma injoignable ou
+# refus (un jeton qui ne désigne aucun moniteur actif, par exemple) · 78 pas de jeton lisible
+# (moniteur non configuré : RIEN n'est parti).
+# Réglages (bancs) : COFFRE_CONTENEUR (coffre), COFFRE_KUMA (http://127.0.0.1:3001),
+# COFFRE_KUMA_JETONS (/boot/config/coffre), COFFRE_KUMA_DELAI (10 s),
+# COFFRE_SONDE_DELAI_DOCKER (20 s), COFFRE_SYNCHRONISEUR (le fichier voisin de cette sonde),
+# COFFRE_SYNC_PYTHON (python3), COFFRE_SYNC_DELAI (60 s : plus que l'attente du verrou du
+# synchroniseur, 30 s, et que sa borne de vérification, 20 s). Les COFFRE_SYNC_* du synchroniseur
+# lui-même (racine, chemins) lui sont transmis tels quels : ce sont les réglages de ses bancs.
+# Compatible bash 3.2 (le Mac, où jouent ses bancs) et bash 5 (le serveur).
+# ═══════════════════════════════════════════════════════════════════════════════════════
+set -uo pipefail
+# Le PATH hérité d'abord (les bancs y placent leurs doublures), puis les dossiers standard, pour
+# qu'un environnement de cron maigre trouve quand même docker, curl et timeout.
+export PATH="${PATH:+$PATH:}/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+CONTENEUR="${COFFRE_CONTENEUR:-coffre}"
+KUMA="${COFFRE_KUMA:-http://127.0.0.1:3001}"
+JETONS="${COFFRE_KUMA_JETONS:-/boot/config/coffre}"
+DELAI="${COFFRE_KUMA_DELAI:-10}"
+# Un démon docker qui ne répond plus est une panne à DIRE, pas une attente sans fin (vécu le
+# 2026-09-15 : `docker ps` et `docker inspect` en désaccord sur un hôte aux métadonnées pleines).
+DELAI_DOCKER="${COFFRE_SONDE_DELAI_DOCKER:-20}"
+# Le synchroniseur est posé À CÔTÉ de cette sonde (même dossier de l'hôte) ; c'est du Python.
+SYNCHRONISEUR="${COFFRE_SYNCHRONISEUR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/synchroniseur}"
+PYTHON_SYNC="${COFFRE_SYNC_PYTHON:-python3}"
+DELAI_SYNC="${COFFRE_SYNC_DELAI:-60}"
+
+dire() { printf '%s coffre/sonde : %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+usage() { echo "usage : sonde-kuma service | sonde-kuma synchroniseur | sonde-kuma sauvegarde <code du crochet> <message>" >&2; exit 64; }
+
+for n in DELAI DELAI_DOCKER DELAI_SYNC; do
+  eval "v=\$$n"
+  [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -gt 0 ] || { echo "$n : un entier positif de secondes (lu : « $v »)" >&2; exit 64; }
+done
+# Une ORIGINE seulement : un chemin, une requête ou des identifiants dans l'URL se mêleraient à
+# celle que curl compose (et un « @ » ferait partir le jeton ailleurs que chez Kuma).
+[[ "$KUMA" =~ ^https?://[A-Za-z0-9.:-]+$ ]] \
+  || { echo "COFFRE_KUMA : une origine http(s)://hôte[:port], sans chemin (lu : « $KUMA »)" >&2; exit 64; }
+
+# pousser <moniteur> <up|down> <message> — rend 0, 75 ou 78 (cf. en-tête).
+pousser() {
+  local moniteur="$1" statut="$2" message="$3"
+  local fichier="$JETONS/kuma-$moniteur.jeton" jeton="" reponse rc code_http corps
+  if [ ! -r "$fichier" ]; then
+    dire "pas de jeton lisible ($fichier) — moniteur « $moniteur » non configuré : RIEN n'est parti"
+    return 78
+  fi
+  # Un jeton lisible par le groupe ou par les autres a pu fuir : on ne s'en sert pas, on le dit
+  # (revue Codex du 2026-09-28). Sur /boot (vfat, fmask=0177), tout fichier est 0600.
+  if [ -n "$(find "$fichier" \( -perm -004 -o -perm -040 \) -print 2>/dev/null)" ]; then
+    dire "jeton de « $moniteur » lisible par d'autres que son propriétaire ($fichier) — RIEN n'est parti : chmod 600"
+    return 78
+  fi
+  IFS= read -r jeton < "$fichier" || true
+  jeton="${jeton%$'\r'}"
+  # Forme des jetons de Kuma (alphanumériques) : tout autre contenu est un fichier abîmé, et un
+  # guillemet ou une espace casseraient la ligne de configuration de curl.
+  if ! [[ "$jeton" =~ ^[A-Za-z0-9_-]{8,128}$ ]]; then
+    dire "jeton de « $moniteur » illisible (forme inattendue dans $fichier) — RIEN n'est parti"
+    return 78
+  fi
+  # --get : les champs deviennent la requête de l'URL lue sur l'entrée standard.
+  reponse="$(printf 'url = "%s/api/push/%s"\n' "$KUMA" "$jeton" \
+             | curl --silent --show-error --get --connect-timeout 5 --max-time "$DELAI" \
+                    --data-urlencode "status=$statut" --data-urlencode "msg=$message" \
+                    --write-out '\n%{http_code}' --config - 2>&1)"
+  rc=$?
+  reponse="${reponse//"$jeton"/•••}"
+  code_http="${reponse##*$'\n'}"
+  corps="${reponse%$'\n'*}"
+  if [ "$rc" = 0 ] && [ "$code_http" = 200 ] && [[ "$corps" == *'"ok":true'* ]]; then
+    return 0
+  fi
+  dire "Kuma n'a pas pris le compte rendu « $moniteur » ($statut) : curl $rc, HTTP ${code_http:-?} — $(printf '%s' "$corps" | tr '\n' ' ' | cut -c1-300)"
+  return 75
+}
+
+# mesurer_service — pose STATUT (up|down) et MESSAGE d'après l'état du conteneur.
+mesurer_service() {
+  local etat rc statut sante echecs revision rev
+  etat="$(timeout "$DELAI_DOCKER" docker inspect --format \
+    '{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}|{{.State.Health.FailingStreak}}{{else}}aucune|0{{end}}|{{index .Config.Labels "org.opencontainers.image.revision"}}' \
+    "$CONTENEUR" 2>&1)"
+  rc=$?
+  STATUT=down
+  if [ "$rc" = 124 ]; then
+    MESSAGE="docker ne répond pas en ${DELAI_DOCKER} s (inspect de « $CONTENEUR »)"
+    return
+  fi
+  if [ "$rc" != 0 ]; then
+    case "$etat" in
+      *[Nn]o\ such\ object*|*[Nn]o\ such\ container*) MESSAGE="conteneur « $CONTENEUR » introuvable" ;;
+      *) MESSAGE="docker inspect en échec (code $rc) : $(printf '%s' "$etat" | tr '\n' ' ' | cut -c1-200)" ;;
+    esac
+    return
+  fi
+  IFS='|' read -r statut sante echecs revision <<< "$etat"
+  rev="${revision:0:12}"
+  if [ "$statut" = running ] && [ "$sante" = healthy ]; then
+    STATUT=up
+    MESSAGE="sain · révision ${rev:-inconnue}"
+  elif [ "$statut" = running ]; then
+    MESSAGE="en marche, santé « $sante » (${echecs} échec(s) de suite) · révision ${rev:-inconnue}"
+  else
+    MESSAGE="conteneur « $statut » · révision ${rev:-inconnue}"
+  fi
+}
+
+# mesurer_synchroniseur — pose STATUT (up|down) et MESSAGE d'après `synchroniseur --verifier`.
+# Lecture seule : le mode --verifier n'écrit rien. Sa ligne d'état (la première) devient le message.
+mesurer_synchroniseur() {
+  local sortie rc ligne
+  STATUT=down
+  if [ ! -r "$SYNCHRONISEUR" ]; then
+    MESSAGE="synchroniseur introuvable ($SYNCHRONISEUR)"
+    return
+  fi
+  sortie="$(timeout "$DELAI_SYNC" "$PYTHON_SYNC" -I "$SYNCHRONISEUR" --verifier 2>&1 < /dev/null)"
+  rc=$?
+  ligne="$(printf '%s\n' "$sortie" | head -n 1 | cut -c1-240)"
+  if [ "$rc" = 124 ]; then
+    MESSAGE="le synchroniseur ne répond pas en ${DELAI_SYNC} s"
+  elif [ "$rc" = 0 ]; then
+    STATUT=up
+    MESSAGE="${ligne:-synchroniseur muet (code 0)}"
+  else
+    MESSAGE="code $rc · ${ligne:-aucune sortie}"
+  fi
+}
+
+case "${1:-}" in
+  service)
+    [ $# = 1 ] || usage
+    mesurer_service
+    pousser service "$STATUT" "$MESSAGE"
+    rc=$?
+    [ "$STATUT" = up ] || [ "$rc" != 0 ] || dire "service $STATUT : $MESSAGE"
+    exit "$rc"
+    ;;
+  synchroniseur)
+    [ $# = 1 ] || usage
+    mesurer_synchroniseur
+    pousser synchroniseur "$STATUT" "$MESSAGE"
+    rc=$?
+    [ "$STATUT" = up ] || [ "$rc" != 0 ] || dire "synchroniseur $STATUT : $MESSAGE"
+    exit "$rc"
+    ;;
+  sauvegarde)
+    [ $# = 3 ] && [[ "$2" =~ ^[0-9]+$ ]] || usage
+    if [ "$2" = 0 ]; then
+      pousser sauvegarde up "$3"
+    else
+      pousser sauvegarde down "code $2 · $3"
+    fi
+    exit $?
+    ;;
+  *) usage ;;
+esac

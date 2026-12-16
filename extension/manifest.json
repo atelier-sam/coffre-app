@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Coffre",
+  "version": "2.2.1",
+  "description": "Range dans Coffre.app les clés et les comptes au moment où ils sont créés, et remplit tes connexions.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwVcoIKN6ixO2QoHK3O7be66I/tOYIYYGWbL7LvpppHaEWrSDIatFlTNhy4d+i/M5WyxyyFA70GbLcEAz+1Dv6Rm3eZUazBk2pGQ6TvWJHePNP0TnW/UAdCfJaxF4WBh3oUB/gi5VwP+MThXy/ipfzdt3MVqOopVppztAW0xNHvfZonGN/uyo4PsNGQhs8WdNoFtB8Q+6X0AMeWUiqLjZ59wUlnMzDwY9GhRNEe/KUbTJ7CEB1ZPLxMIbJfGNh4zBVNM4XSUkXoHErbSon1KGwhsf6ohoE+CI3IC0wW/rhmJa2s9y8I8vsPUwULEF9ZilzoWOZOlke5x3PCTEVhqztQIDAQAB",
+  "minimum_chrome_version": "140",
+  "permissions": ["nativeMessaging", "storage", "webNavigation"],
+  "background": { "service_worker": "fond.js" },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["detecteur.js", "reglages.js", "incrustation.js", "contenu.js", "remplir.js"], "run_at": "document_idle", "all_frames": true }
+  ],
+  "web_accessible_resources": [{ "resources": ["cadre.html", "menu.html"], "matches": ["http://*/*", "https://*/*"] }],
+  "commands": { "_execute_action": {} },
+  "action": { "default_popup": "fenetre.html", "default_title": "Coffre" },
+  "icons": { "16": "icons/16.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

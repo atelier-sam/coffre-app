@@ -1,0 +1,866 @@
+#!/usr/bin/python3 -I
+"""DOUBLURE de la CLI coffre, pour les bancs de Coffre.app. CE N'EST PAS LA CLI.
+
+Elle tient la surface que l'app appelle (SESSION.md § 2, commandes.py), avec des données et un
+matériau de TEST, et elle JOURNALISE ce qu'elle a reçu — descripteurs ouverts, environnement, argv,
+EMPREINTES (sha256) de l'entrée standard et du descripteur 3 — jamais leur contenu.
+
+Garde : elle refuse de tourner sans COFFRE_ETAT, ou avec l'état réel de l'utilisateur (sortie 70). Une app ou
+un banc mal réglé qui la lancerait « pour de vrai » s'arrête là, sans rien toucher.
+
+Scénario (facultatif) : $COFFRE_ETAT/scenario.json
+  {"ouvrir": {"code": 0, "materiau": "normal"|"trop_long"|"vide"|"aucun", "attente": 0},
+   "codes": {"<commande>": <code>}, "attente": {"<commande>": <secondes>},
+   "site_add": "cree"|"maj"}
+Journal : une ligne JSON par appel dans $COFFRE_ETAT/journal.jsonl.
+"""
+import os
+import stat
+import sys
+
+# ── 1. l'état des descripteurs AVANT d'ouvrir quoi que ce soit ─────────────────────────────
+OUVERTS = []
+for _fd in range(0, 256):
+    try:
+        _st = os.fstat(_fd)
+    except OSError:
+        continue
+    OUVERTS.append({"fd": _fd, "type": "fifo" if stat.S_ISFIFO(_st.st_mode) else
+                    "socket" if stat.S_ISSOCK(_st.st_mode) else
+                    "fichier" if stat.S_ISREG(_st.st_mode) else
+                    "car" if stat.S_ISCHR(_st.st_mode) else "autre"})
+
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import time  # noqa: E402
+
+ETAT = os.environ.get("COFFRE_ETAT", "")
+REEL = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Coffre")
+if not ETAT or os.path.realpath(ETAT) == os.path.realpath(REEL):
+    sys.stderr.write("doublure : COFFRE_ETAT absent ou RÉEL — refus\n")
+    sys.exit(70)
+
+MAX_MATERIAU = 8192
+
+
+def scenario():
+    try:
+        with open(os.path.join(ETAT, "scenario.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+SCENARIO = scenario()
+
+
+def materiau_de_test():
+    """Le matériau de TEST (forme de SESSION.md § 1, valeurs factices), dérivé de la graine."""
+    graine = SCENARIO.get("graine", "banc")
+    epingle = hashlib.sha1(("epingle-" + graine).encode()).hexdigest()
+    import base64
+    k_site = base64.b64encode(hashlib.sha256(("k_site-" + graine).encode()).digest()).decode()
+    ligne = json.dumps({"format": 1, "epingle": epingle,
+                        "cle_coffre_perso": "AGE-SECRET-KEY-1DOUBLURE" + hashlib.sha256(graine.encode()).hexdigest().upper(),
+                        "k_site": k_site}, separators=(",", ":")) + "\n"
+    return ligne.encode("utf-8"), epingle
+
+
+def empreinte(octets):
+    return {"longueur": len(octets), "sha256": hashlib.sha256(octets).hexdigest()}
+
+
+def type_fd(fd):
+    try:
+        m = os.fstat(fd).st_mode
+    except OSError:
+        return None
+    return "fifo" if stat.S_ISFIFO(m) else "socket" if stat.S_ISSOCK(m) else "fichier" if stat.S_ISREG(m) else "autre"
+
+
+# L'environnement est journalisé par ses CLÉS ; seules les valeurs des variables attendues sont
+# gardées. Lancée à la main depuis un terminal, la doublure recevrait tout l'environnement de
+# l'utilisateur (jetons compris) : un journal ne recopie jamais une valeur qu'il ne connaît pas.
+ENV_LISIBLES = ("HOME", "PATH", "LANG", "COFFRE_ETAT")
+JOURNAL = {"argv": sys.argv[1:], "env_cles": sorted(os.environ),
+           "env": {k: os.environ[k] for k in ENV_LISIBLES if k in os.environ}, "isole": sys.flags.isolated,
+           "fds": OUVERTS, "pid": os.getpid(), "pgid": os.getpgid(0), "ppid": os.getppid()}
+
+
+# Le début est noté AVANT toute attente : un banc qui éprouve la borne de temps doit pouvoir
+# vérifier que le processus a bien été arrêté.
+with open(os.path.join(ETAT, "debuts.jsonl"), "a") as _f:
+    _f.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:]}) + "\n")
+
+
+def journaliser(code):
+    JOURNAL["code"] = code
+    with open(os.path.join(ETAT, "journal.jsonl"), "a") as f:
+        f.write(json.dumps(JOURNAL) + "\n")
+
+
+def sortir(code, sortie=b"", erreur=""):
+    journaliser(code)
+    if sortie:
+        sys.stdout.buffer.write(sortie)
+        sys.stdout.buffer.flush()
+    if erreur:
+        sys.stderr.write(erreur + "\n")
+    sys.exit(code)
+
+
+def lire_stdin():
+    d = sys.stdin.buffer.read()
+    JOURNAL["stdin"] = empreinte(d)
+    return d
+
+
+# ── 2. option globale --cles-perso-fd N ─────────────────────────────────────────────────────
+args = sys.argv[1:]
+cles_fd = None
+if len(args) >= 2 and args[0] == "--cles-perso-fd":
+    cles_fd = int(args[1])
+    args = args[2:]
+    if type_fd(cles_fd) not in ("fifo", "socket"):
+        sortir(2, erreur="--cles-perso-fd : tube attendu")
+    recu = b""
+    while True:
+        m = os.read(cles_fd, 65536)
+        if not m:
+            break
+        recu += m
+        if len(recu) > MAX_MATERIAU:
+            break
+    os.close(cles_fd)
+    JOURNAL["fd3"] = empreinte(recu)
+    attendu, _ = materiau_de_test()
+    JOURNAL["fd3_conforme"] = recu == attendu
+    if len(recu) > MAX_MATERIAU:
+        sortir(2, erreur="--cles-perso-fd : plus de 8192 octets")
+    if recu != attendu:
+        sortir(8, erreur="cette clé n'ouvre pas ce coffre (doublure)")
+
+cmd = args[0] if args else ""
+JOURNAL["commande"] = cmd
+attente = SCENARIO.get("attente", {}).get(cmd, 0)
+if attente:
+    time.sleep(attente)
+code_force = SCENARIO.get("codes", {}).get(cmd)
+
+
+def opt(nom, defaut=None):
+    return args[args.index(nom) + 1] if nom in args and args.index(nom) + 1 < len(args) else defaut
+
+
+def perso_sans_session():
+    """La vraie CLI passerait par l'enclave : le mot de passe du Mac. Un banc qui arrive ici a
+    trouvé le défaut que Coffre.app existe pour empêcher."""
+    sortir(97, erreur="doublure : lecture perso SANS session — la vraie CLI aurait demandé le mot de passe")
+
+
+LOGINS_PERSO = [
+    {"id": "a1" * 16, "name": "banque-exemple.test", "username": "alice@exemple.test",
+     "url": "https://banque-exemple.test/connexion", "updated_at": "2026-09-20T08:12:00Z", "has_password": True},
+    {"id": "b2" * 16, "name": "forum.exemple", "username": "alice_atelier",
+     "url": "https://forum.exemple", "updated_at": "2026-08-02T17:40:00Z", "has_password": True},
+    {"id": "c3" * 16, "name": "impots.exemple.test", "username": "1234567890123",
+     "url": "https://impots.exemple.test", "updated_at": None, "has_password": True},
+    {"id": "d4" * 16, "name": "Note d'essai", "username": "", "url": "",
+     "updated_at": "2026-07-14T09:00:00Z", "has_password": True},
+    {"id": "e5" * 16, "name": "velo-club.exemple", "username": "alice@exemple.test",
+     "url": "https://velo-club.exemple/membres", "updated_at": "2026-09-01T12:00:00Z", "has_password": True},
+]
+LOGINS_PRO = [
+    {"id": "f6" * 16, "name": "gitea / admin", "username": "alice", "url": "https://<masqué>@git.exemple/",
+     "updated_at": "2026-09-27T21:00:00Z", "has_password": True},
+    {"id": "07" * 16, "name": "ovh / api_key", "username": "alice@ovh.exemple", "url": "",
+     "updated_at": "2026-06-11T10:00:00Z", "has_password": True},
+]
+# La liste UNIQUE (EntreeInventaire) : deux entrées d'UN MÊME hôte (git.exemple : la clé infra ET le
+# compte de connexion perso — ce que la fiche réunit), un autre hôte, un service SANS URL à six clés
+# (agent_pilote : UNE ligne, fiche compacte), un service sans URL à une clé (ovh), et une note
+# perso (ni hôte ni service : « à ranger »). Clés fermées de EntreeInventaire.
+def _ligne(id_, hote, groupe, service, champ, libelle, identifiant, perimetre):
+    return {"id": id_, "hote": hote, "groupe": groupe, "service": service, "champ": champ,
+            "libelle": libelle, "identifiant": identifiant, "perimetre": perimetre, "has_password": True}
+
+
+INVENTAIRE = [
+    _ligne("f6" * 16, "git.exemple", "git.exemple", "gitea", "admin", "gitea / admin", "alice", "infra"),
+    _ligne("a1" * 16, "git.exemple", "git.exemple", "", "", "git.exemple", "alice-perso", "perso"),
+    _ligne("b2" * 16, "forum.exemple", "forum.exemple", "", "", "forum.exemple", "alice_atelier", "perso"),
+    _ligne("07" * 16, "", "ovh", "ovh", "api_key", "ovh / api_key", "alice@ovh.exemple", "infra"),
+    _ligne("d4" * 16, "", "", "", "", "Note d'essai", "", "perso"),
+] + [
+    _ligne("%02x" % (0x30 + i) * 16, "", "agent_pilote", "agent_pilote", champ,
+           "agent_pilote / " + champ, "", "infra")
+    for i, champ in enumerate(("comms_auth_token", "session_secret", "brain_query_tool_token",
+                               "terminal_tool_token", "cluster_api_key", "memory_tool_token"))
+]
+HISTOIRE = [
+    {"ts": "2026-09-20T08:12:00Z", "field": "password", "old": "", "host": "alice@mac-mini",
+     "auteur": "alice@mac-mini", "par_moi": True, "src": "saisie", "version": "9" * 40, "precedente": "8" * 40},
+    {"ts": "2026-06-02T10:00:00Z", "field": "url", "old": "", "host": "sage",
+     "auteur": "sage", "par_moi": False, "src": "coffre", "version": "8" * 40, "precedente": "7" * 40},
+]
+
+
+def json_sortie(obj):
+    return (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+# ── 3. commandes ────────────────────────────────────────────────────────────────────────────
+if cmd == "session":
+    if args[1:3] != ["ouvrir", "--vers-fd"] or len(args) != 4:
+        sortir(2, erreur="usage : coffre session ouvrir --vers-fd N")
+    fd = int(args[3])
+    if fd < 3 or type_fd(fd) not in ("fifo", "socket"):
+        sortir(2, erreur="--vers-fd : tube attendu (≥ 3)")
+    JOURNAL["vers_fd"] = type_fd(fd)
+    o = SCENARIO.get("ouvrir", {})
+    if o.get("attente"):
+        time.sleep(o["attente"])
+    m, epingle = materiau_de_test()
+    genre = o.get("materiau", "normal")
+    if genre == "trop_long":
+        m = b"x" * (MAX_MATERIAU + 100)
+    elif genre == "vide":
+        m = b""
+    JOURNAL["ecrit"] = empreinte(m if genre != "aucun" else b"")
+    if genre != "aucun":
+        try:
+            os.write(fd, m)
+        except BrokenPipeError:
+            os.close(fd)
+            sortir(2, erreur="écriture du matériau : l'appelant a fermé son bout")
+    os.close(fd)
+    code = o.get("code", 0)
+    sortir(code, json_sortie({"ouverte": True, "epingle": epingle[:12]}) if code == 0 else b"",
+           "" if code == 0 else "ouverture refusée (doublure, code %d)" % code)
+
+if code_force is not None:
+    sortir(code_force, b"", "échec simulé (doublure) : code %d" % code_force)
+
+if cmd == "inventaire":
+    perimetre = opt("--perimetre")
+    if perimetre not in (None, "perso", "infra"):
+        sortir(2, erreur="usage : coffre inventaire [--perimetre perso|infra]")
+    # Sans drapeau — ou --perimetre perso — la liste lit le perso : la vraie CLI exige la clé perso
+    # (session). --perimetre infra ne la demande pas (les secrets des agents, verrou fermé).
+    if perimetre in (None, "perso") and cles_fd is None:
+        perso_sans_session()
+    lignes = [l for l in INVENTAIRE if perimetre is None or l["perimetre"] == perimetre]
+    sortir(0, json_sortie(lignes))
+
+# ── appareils, demandes, approuver, revoquer (API § 7.6) ────────────────────────────────────
+# Données de TEST seulement (noms, clés publiques factices). La demande de signature est fabriquée
+# comme la vraie CLI la fabrique (approbation.faire_signer) : SSHSIG recalculé, transition liée au
+# registre par l'empreinte de blob ; `falsifier` (scénario) en altère UNE partie, pour que les bancs
+# prouvent que l'app la refuse AVANT l'invite.
+APPAREILS = {
+    "adopte": True, "transition": 1, "ancre": "ABCD-EFGH-JKMN-PQRS-TVWX", "registre": {"version": 1},
+    "autorites": [{"nom": "mac-se", "portee": "*"}, {"nom": "secours", "portee": ["remplacer-autorite", "reprise"]}],
+    "appareils": [
+        {"nom": "mac-mini", "actif": True, "age": "age1" + "q" * 58,
+         "capacites": ["autoriser", "ecrire:infra", "ecrire:perso", "journal", "lire:infra", "lire:perso"]},
+        {"nom": "portable", "actif": True, "age": "age1" + "p" * 58, "capacites": ["journal", "lire:infra"]}],
+    "rechiffrement": {"infra": {"faits": 12, "total": 40}, "perso": None, "serveur": None}}
+DEMANDES = [
+    {"id": "a" * 16, "depuis_s": 42, "origine": "10.0.0.50", "valide": True, "motif": None, "nom": "iphone",
+     "capacites_demandees": ["lire:infra"], "code": "ABCDEFGH"},
+    {"id": "b" * 16, "depuis_s": 1000, "origine": "10.0.0.51", "valide": False,
+     "motif": "demande expirée (plus de 15 minutes)", "nom": "vieux", "capacites_demandees": ["journal"], "code": None}]
+
+
+def chaine_ssh(octets):
+    return len(octets).to_bytes(4, "big") + octets
+
+
+def donnee_sshsig(espace, message):
+    return (b"SSHSIG" + chaine_ssh(espace.encode()) + chaine_ssh(b"") + chaine_ssh(b"sha512")
+            + chaine_ssh(hashlib.sha512(message).digest()))
+
+
+def empreinte_blob(octets):
+    return hashlib.sha1(b"blob %d\x00" % len(octets) + octets).hexdigest()
+
+
+def canon(objet):
+    return (json.dumps(objet, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+# ── mise-en-service (API § 8, assistant de Coffre.app) ──────────────────────────────────────
+# Les FAITS vivent dans $COFFRE_ETAT/mes-faits.json (départ : scenario["mes"]) ; `etat` en DÉDUIT l'état de chaque étape
+# comme la vraie CLI (mise_en_service.etat) : jamais un journal d'étapes. Les gestes ne font que changer des faits, et
+# produisent les formes du contrat (JSON sur stdout, code de sortie du § 4). La clé papier arrive par un tube
+# (`--cle-papier-fd N`) : la doublure journalise son EMPREINTE et si elle l'a vue dans son argv ou son environnement.
+#
+# Scénario : {"mes": {<faits de départ>}, "hote_absent": bool, "mes_codes": {"<geste>": <code>}, "cle_refusee": bool}
+MES_ACTIF = "mes" in SCENARIO
+MES_DOSSIER = os.path.join(ETAT, "mise-en-service")
+MES_FAITS = os.path.join(ETAT, "mes-faits.json")
+MES_DEFAUT = {"admin_pose": False, "secours_connue": False, "essai": None, "plan": False, "depot_fonde": False,
+              "adoptee": False, "ancre": None, "rech": None, "sync": "migration-en-attente", "enrol": False,
+              "bundle_porte": False, "bundle_frais": False, "inscrits": [],
+              # Identité age du Mac : `basculee` = cle-infra.txt est l'identité neuve ; l'ancienne n'existe qu'après la bascule
+              # (elle est alors déplacée en cle-infra.ancienne.txt) ; révoquée = l'ancien Portable n'est plus destinataire d'infra.
+              "basculee": False, "ancienne_revoquee": False}
+SECOURS_CLE = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBALGnJe+9U9b5ZAYPwy5IynihfPG7Uo2ARMR0hUzrra"
+ALPHABET_ANCRE = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+ACCORDEES = ["ecrire:infra", "ecrire:perso", "ecrire:serveur", "journal", "lire:infra", "lire:perso", "lire:serveur"]
+
+
+def mes_charger():
+    faits = dict(MES_DEFAUT)
+    try:
+        with open(MES_FAITS) as fichier:
+            faits.update(json.load(fichier))
+    except (OSError, ValueError):
+        faits.update(SCENARIO.get("mes", {}))
+    return faits
+
+
+def mes_ecrire(faits):
+    with open(MES_FAITS, "w") as fichier:
+        json.dump(faits, fichier)
+
+
+def ancre_groupee(octets):
+    bits = "".join(format(o, "08b") for o in hashlib.sha256(b"coffre/v1/ancre" + octets).digest())
+    brute = "".join(ALPHABET_ANCRE[int(bits[i:i + 5], 2)] for i in range(0, 100, 5))
+    return "-".join(brute[i:i + 4] for i in range(0, 20, 4))
+
+
+def canon_ascii_mes(objet):  # `registre._canon`, à l'octet près
+    return (json.dumps(objet, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
+def mes_pub():
+    try:
+        with open(os.path.join(ETAT, "autorite", "mac-se.pub")) as fichier:
+            return fichier.read().strip() or None
+    except OSError:
+        return None
+
+
+def mes_presente():
+    return mes_pub() is not None and os.path.exists(os.path.join(ETAT, "autorite", "mac-se.poignee"))
+
+
+def mes_plan_objet():
+    autorites = [{"nom": "mac-se", "cle": mes_pub(), "portee": "*"},
+                 {"nom": "secours", "cle": SECOURS_CLE, "portee": ["remplacer-autorite", "reprise"]}]
+    appareils = {"mac-mini": {"ssh": "ssh-ed25519 AAAAMACMINI", "age": "age1" + "n" * 58, "capacites": ACCORDEES, "actif": True},
+                 "portable": {"ssh": "ssh-ed25519 AAAAPORTABLE", "age": "age1" + "p" * 58, "capacites": ["lire:infra"],
+                               "actif": True}}
+    return {"format": 1, "autorites": autorites, "appareils": appareils}
+
+
+def mes_plan_faits():
+    chemin = os.path.join(MES_DOSSIER, "plan-fondation.json")
+    try:
+        with open(chemin, "rb") as fichier:
+            brut = fichier.read()
+        plan = json.loads(brut)
+    except (OSError, ValueError):
+        return {"present": False, "chemin": chemin, "ancre": None, "sha256": None, "refus": None}
+    return {"present": True, "chemin": chemin, "ancre": ancre_groupee(canon_ascii_mes({"format": 1, "autorites": plan["autorites"]})),
+            "sha256": hashlib.sha256(brut).hexdigest(), "refus": None}
+
+
+def mes_rech(faits):
+    if not faits["adoptee"]:
+        return None
+    brut = faits["rech"] or {"perso": [3, 3], "infra": [40, 40], "serveur": [5, 5]}
+    return {m: {"faits": v[0], "total": v[1]} for m, v in brut.items()}
+
+
+def mes_preuve(faits):
+    e, adoptee = faits["essai"], faits["adoptee"]
+    avant, chaine = e == "avant" and not adoptee, e == "chaine" and adoptee
+    return {"faite": avant or chaine, "date": "2026-12-15T09:00:00Z" if e else None,
+            "transition": (1 if adoptee else 0) if e else None, "avant_fondation": avant, "chaine": chaine, "a_jour": bool(e)}
+
+
+def mes_infra_serveur_finis(rech):
+    return rech is not None and all(rech[m]["faits"] >= rech[m]["total"] for m in ("infra", "serveur"))
+
+
+def mes_identite(f, plan, rech):
+    """Comme `_faits_identite` de la vraie CLI : déduit des faits, jamais d'un compteur d'étapes."""
+    basculee = f["basculee"]
+    return {"basculee": basculee, "neuve_presente": plan["present"] or basculee, "ancienne_presente": basculee,
+            "possible": (not basculee) and mes_infra_serveur_finis(rech),
+            "retour_possible": basculee and not f["ancienne_revoquee"]}
+
+
+def mes_etat():
+    f, hote_ok = mes_charger(), not SCENARIO.get("hote_absent")
+    presente, adoptee, rech = mes_presente(), f["adoptee"], mes_rech(f)
+    preuve, plan = mes_preuve(f), mes_plan_faits()
+    sec_inscrite = adoptee and f["secours_connue"]
+    complet = rech is not None and all(c["faits"] >= c["total"] for c in rech.values())
+    e = {1: "faite" if presente else "a-faire"}
+    e[2] = ("faite" if sec_inscrite else "a-faire") if adoptee else ("faite" if f["secours_connue"] and preuve["avant_fondation"] else "a-faire")
+    e[3] = ("faite" if complet else "en-cours") if adoptee else ("en-cours" if f["depot_fonde"] else "a-faire")
+    if not adoptee:
+        e[4] = e[5] = "a-faire"
+    else:
+        e[4] = "attente-hote" if not hote_ok else ("faite" if f["sync"] == "a-jour" and f["enrol"] and preuve["chaine"] else "a-faire")
+        e[5] = "faite" if f["inscrits"] else ("attente-hote" if not hote_ok else "a-faire")
+    courante = next((n for n in range(1, 6) if e[n] != "faite"), None)
+    a_adopter = plan["ancre"] if (not adoptee and f["depot_fonde"] and plan["present"]) else None
+    chaine = {"adoptee": adoptee, "format": 3 if adoptee else 1, "transition": 1 if adoptee else 0,
+              "ancre": f["ancre"] if adoptee else None, "depot_fonde": f["depot_fonde"], "ancre_a_adopter": a_adopter}
+    sync = {"etat": f["sync"], "code": 0 if f["sync"] == "a-jour" else 6, "ligne": "synchroniseur : " + f["sync"]}
+    appareils = []
+    if adoptee:
+        appareils = [{"nom": "mac-mini", "actif": True, "capacites": ACCORDEES, "moi": True},
+                     {"nom": "portable", "actif": True, "capacites": ["lire:infra"], "moi": False}]
+        appareils += [{"nom": n, "actif": True, "capacites": ACCORDEES, "moi": False} for n in f["inscrits"]]
+    return {
+        "format": 1, "etape_courante": courante, "hote": {"joignable": hote_ok, "motif": None if hote_ok else "hôte injoignable (doublure)"},
+        "etapes": [
+            {"n": 1, "nom": "cle-du-mac", "etat": e[1], "faits": {"autorite": {
+                "nom": "mac-se", "presente": presente, "cle": mes_pub() if presente else None, "inscrite": adoptee and presente}}},
+            {"n": 2, "nom": "cle-papier", "etat": e[2], "faits": {
+                "secours": {"connue": f["secours_connue"], "cle": SECOURS_CLE if f["secours_connue"] else None, "inscrite": sec_inscrite},
+                "essai": preuve}},
+            {"n": 3, "nom": "fondation", "etat": e[3], "faits": {
+                "admin": {"pose": f["admin_pose"], "manque": [] if f["admin_pose"] else ["admin_hote", "admin_publier"], "refus": None},
+                "identite_neuve": {"presente": plan["present"], "age": "age1" + "n" * 58 if plan["present"] else None,
+                                   "chemin": os.path.join(MES_DOSSIER, "cle-infra.neuve.txt")},
+                "plan": plan, "chaine": chaine, "rechiffrement": rech}},
+            {"n": 4, "nom": "serveur", "etat": e[4], "faits": {
+                "synchroniseur": sync if hote_ok else None,
+                "enrolement": {"posee": f["enrol"], "cle_locale": True, "lignes": 1 if f["enrol"] else 0} if hote_ok else None,
+                "bundle": {"present": True, "date": "2026-12-15T09:42:00Z", "age_s": 3600, "taille": 4096, "tete": "a" * 40,
+                           "frais": f["bundle_frais"], "porte_transition": f["bundle_porte"] if adoptee else None} if hote_ok else None,
+                "essai": preuve}},
+            {"n": 5, "nom": "inscription", "etat": e[5], "faits": {
+                "demandes": [d for d in SCENARIO.get("demandes", DEMANDES) if d["valide"]] if (hote_ok and adoptee) else None,
+                "appareils": appareils, "inscrits": f["inscrits"],
+                "identite_du_mac": mes_identite(f, plan, rech) if adoptee else None}},
+        ],
+        "duree_ms": 12}
+
+
+def appareils_vue():
+    vue = dict(SCENARIO.get("appareils", APPAREILS))
+    if MES_ACTIF:
+        vue["adopte"] = mes_charger()["adoptee"]
+        if not vue["adopte"]:
+            vue["message"] = "aucune chaîne d'autorités adoptée (doublure)"
+    return vue
+
+
+if cmd == "mise-en-service":
+    geste = args[1] if len(args) > 1 else ""
+    JOURNAL["geste"] = geste + (" " + args[2] if geste == "serveur" and len(args) > 2 else "")
+    cle_geste = JOURNAL["geste"]
+    if cle_geste in SCENARIO.get("mes_codes", {}):
+        sortir(SCENARIO["mes_codes"][cle_geste], b"", "échec simulé (doublure) : mise-en-service %s" % cle_geste)
+    faits = mes_charger()
+    hote_ok = not SCENARIO.get("hote_absent")
+
+    def exiger_hote():
+        if not hote_ok:
+            sortir(3, erreur="hôte injoignable (doublure) : rien n'est fait")
+
+    def exiger_admin():
+        if not faits["admin_pose"]:
+            sortir(2, erreur="COFFRE_ADMIN_HOTE non configuré (doublure) : « coffre mise-en-service admin » d'abord")
+
+    if geste == "etat":
+        if SCENARIO.get("etat_lent"):  # banc de captures : la première lecture dure (état « Chargement »)
+            time.sleep(float(SCENARIO["etat_lent"]))
+        if SCENARIO.get("etat_casse"):  # banc : une CLI plus récente que l'app, dont la forme n'est plus celle du contrat
+            sortir(0, json_sortie({"format": 2, "etapes": []}))
+        sortir(0, json_sortie(mes_etat()))
+    if geste == "admin":
+        deja = faits["admin_pose"]
+        faits["admin_pose"] = True
+        mes_ecrire(faits)
+        sortir(0, json_sortie({"admin": "deja" if deja else "pose", "chemin": os.path.join(ETAT, "admin.json"),
+                               "ajoutees": [] if deja else ["admin_hote"], "remplacees": []}))
+    if geste == "cle-papier":
+        fd = int(opt("--cle-papier-fd", "-1"))
+        JOURNAL["fd_cle_papier_type"] = type_fd(fd)
+        if fd < 3 or type_fd(fd) not in ("fifo", "socket"):
+            sortir(2, erreur="--cle-papier-fd : tube attendu (≥ 3)")
+        recu = b""
+        while True:
+            morceau = os.read(fd, 4096)
+            if not morceau:
+                break
+            recu += morceau
+        os.close(fd)
+        texte = recu.decode("latin-1")
+        # Ce que l'enfant a VU : la clé reçue figure-t-elle dans son argv ou son environnement ? (jamais : le banc le prouve)
+        JOURNAL["cle_papier"] = empreinte(recu)
+        JOURNAL["cle_dans_argv"] = any(texte in a for a in sys.argv)
+        JOURNAL["cle_dans_env"] = any(texte in v for v in os.environ.values())
+        if not re.fullmatch(r"AGE-SECRET-KEY-1[02-9AC-HJ-NP-Z]{58}", texte):
+            sortir(2, erreur="clé papier illisible (AGE-SECRET-KEY-1… attendu)")
+        exiger_admin()
+        exiger_hote()
+        if SCENARIO.get("cle_refusee"):
+            sortir(8, erreur="cette clé papier n'ouvre pas la sauvegarde : rien n'est écrit")
+        if faits["adoptee"] and not faits["bundle_porte"]:
+            sortir(2, erreur="le bundle de l'hôte ne porte pas la transition 1 : « coffre mise-en-service serveur bundle » d'abord")
+        faits["secours_connue"], faits["essai"] = True, "chaine" if faits["adoptee"] else "avant"
+        mes_ecrire(faits)
+        sortir(0, json_sortie({"secours": SECOURS_CLE, "secours_ecrit": True, "essai": {
+            "deja": False, "date": "2026-12-15T09:00:00Z", "transition": 1 if faits["adoptee"] else 0, "site": faits["adoptee"],
+            "lignes": ["essai infra : entrée relue (empreinte 0a1b2c3d)", "essai perso : entrée relue par la seule clé papier"]}}))
+    if geste == "plan":
+        exiger_admin()
+        exiger_hote()
+        if not mes_presente() or not faits["secours_connue"] or faits["adoptee"]:
+            sortir(2, erreur="étapes 1 et 2 d'abord, et pas de chaîne adoptée (doublure)")
+        objet = mes_plan_objet()
+        # Banc : une CLI dont l'ancre n'est pas celle que l'app calcule (l'app doit refuser de montrer ce plan).
+        ancre_annoncee = (ancre_groupee(b"une autre ancre") if SCENARIO.get("ancre_fausse")
+                          else ancre_groupee(canon_ascii_mes({"format": 1, "autorites": objet["autorites"]})))
+        os.makedirs(MES_DOSSIER, exist_ok=True)
+        chemin = os.path.join(MES_DOSSIER, "plan-fondation.json")
+        brut = (json.dumps(objet, sort_keys=True, indent=1) + "\n").encode("utf-8")
+        with open(chemin, "wb") as fichier:
+            fichier.write(brut)
+        os.chmod(chemin, 0o600)
+        faits["plan"] = True
+        mes_ecrire(faits)
+        sortir(0, json_sortie({
+            "plan": objet, "chemin": chemin, "sha256": hashlib.sha256(brut).hexdigest(), "ecrit": True,
+            "ancre": ancre_annoncee, "moi": "mac-mini",
+            "identite_neuve": {"chemin": os.path.join(MES_DOSSIER, "cle-infra.neuve.txt"), "age": "age1" + "n" * 58, "creee": True},
+            "rechiffre": {"perso": 3, "infra": 40}}))
+    if geste == "bascule":
+        # `coffre mise-en-service bascule [--retour]` (API § 8.3) : local, sans hôte ; PREUVE AVANT faite par la CLI.
+        if not faits["adoptee"]:
+            sortir(2, erreur="aucune chaîne adoptée : rien à basculer")
+        preuve = {"secret_age": True, "entree": "infra/0a1b2c3d"}
+        if "--retour" in args:
+            if not faits["basculee"]:
+                sortir(2, erreur="aucune ancienne identité : rien à rétablir")
+            if faits["ancienne_revoquee"]:
+                sortir(2, erreur="l'ancienne identité n'est plus destinataire d'infra (appareil révoqué) : le retour ne la ferait plus lire")
+            faits["basculee"] = False
+            mes_ecrire(faits)
+            sortir(0, json_sortie({"bascule": "retour", "age": "age1" + "o" * 58, "preuve_apres": preuve}))
+        if faits["basculee"]:
+            sortir(0, json_sortie({"bascule": "deja", "age": "age1" + "n" * 58}))
+        if not mes_infra_serveur_finis(mes_rech(faits)):
+            sortir(2, erreur="temps R de infra pas fini : l'identité neuve ne lit pas encore tout")
+        faits["basculee"] = True
+        mes_ecrire(faits)
+        sortir(0, json_sortie({"bascule": "faite", "age": "age1" + "n" * 58, "preuve_avant": preuve, "preuve_apres": preuve,
+                               "ancienne": os.path.join(MES_DOSSIER, "cle-infra.ancienne.txt")}))
+    if geste == "serveur":
+        sous = args[2] if len(args) > 2 else ""
+        exiger_admin()
+        exiger_hote()
+        if not faits["adoptee"]:
+            sortir(2, erreur="synchroniseur dormant : la chaîne n'est pas fondée (doublure)")
+        if sous == "a-blanc":
+            lignes = [{"fichier": "authorized_keys", "op": "=", "texte": 'restrict,command="python3 -I /x/portier mac-mini" ssh-ed25519 AAAAMACMINI coffre-mac-mini'},
+                      {"fichier": "authorized_keys", "op": "=", "texte": 'restrict,command="python3 -I /x/portier portable" ssh-ed25519 AAAAPORTABLE coffre-portable'}]
+            if not faits["enrol"]:
+                lignes.append({"fichier": "authorized_keys", "op": "+",
+                               "texte": 'restrict,command="python3 -I /boot/config/coffre/enrolement guichet" ssh-ed25519 AAAAENROLEMENT coffre-enrolement'})
+            acces = [{"nom": "mac-mini", "op": "=", "actif": True, "moi": True}, {"nom": "portable", "op": "=", "actif": True, "moi": False}]
+            acces.append({"nom": "enrolement", "op": "=" if faits["enrol"] else "+", "actif": True, "moi": False})
+            sortir(0, json_sortie({"resume": "%d ligne(s) d'accès" % len(lignes), "fichiers": [] if faits["enrol"] else ["authorized_keys"],
+                                   "migration": faits["sync"] != "a-jour", "reprises": 2, "retirees": [], "orphelines": [],
+                                   "dormant": False, "lignes": lignes, "code_synchroniseur": 6, "acces": acces}))
+        if sous == "migrer":
+            deja = faits["sync"] == "a-jour"
+            faits["sync"] = "a-jour"
+            mes_ecrire(faits)
+            sortir(0, json_sortie({"migration": "deja" if deja else "faite", "verifier": {"code": 0, "ligne": "synchroniseur : a-jour"}}))
+        if sous == "enrolement":
+            deja = faits["enrol"]
+            faits["enrol"] = True
+            mes_ecrire(faits)
+            sortir(0, json_sortie({"enrolement": "deja" if deja else "faite", "cle": "ssh-ed25519 AAAAENROLEMENT coffre-enrolement",
+                                   "cle_creee": not deja, "cle_privee": os.path.join(MES_DOSSIER, "enrolement")}))
+        if sous == "bundle":
+            deja = faits["bundle_porte"] and faits["bundle_frais"]
+            faits["bundle_porte"] = faits["bundle_frais"] = True
+            mes_ecrire(faits)
+            sortir(0, json_sortie({"bundle": "deja" if deja else "fait", "present": True, "date": "2026-12-15T09:42:00Z",
+                                   "frais": True, "porte_transition": True}))
+    sortir(2, erreur="doublure : geste de mise en service inconnu")
+
+if MES_ACTIF and cmd == "rechiffrer":
+    if cles_fd is None:
+        perso_sans_session()  # le temps R lit le perso
+    magasin = args[1] if len(args) > 1 else ""
+    faits = mes_charger()
+    brut = faits["rech"] or {"perso": [3, 3], "infra": [40, 40], "serveur": [5, 5]}
+    if magasin not in brut:
+        sortir(2, erreur="usage : coffre rechiffrer <perso|infra|serveur>")
+    brut[magasin] = [brut[magasin][1], brut[magasin][1]]
+    faits["rech"] = brut
+    mes_ecrire(faits)
+    sortir(0, b"", "rechiffrement de %s : terminé (doublure)" % magasin)
+
+if cmd in ("appareils", "demandes") and cmd in SCENARIO.get("injoignable", []):
+    # Le Mac hors du réseau du serveur : la CLI sort en 3 (connexion), comme la vraie.
+    sortir(3, erreur="hôte injoignable (doublure)")
+FONDER = cmd == "appareils" and args[1:2] == ["fonder"]  # `appareils fonder --plan F` (P7b-5) : la fondation de la chaîne
+if cmd == "appareils" and args[1:2] == ["adopter"] and MES_ACTIF:
+    # `coffre appareils adopter --ancre A` : l'ancre vient du PLAN que l'app a lu ; une autre est refusée (8), rien d'adopté.
+    faits = mes_charger()
+    plan_ancre = mes_plan_faits()["ancre"]
+    if not (faits["depot_fonde"] and plan_ancre and (opt("--ancre", "") or "").replace("-", "").upper() == plan_ancre.replace("-", "")):
+        sortir(8, erreur="ancre fausse : rien n'est adopté (doublure)")
+    faits["adoptee"], faits["ancre"] = True, plan_ancre
+    mes_ecrire(faits)
+    sortir(0, b"", "chaîne adoptée (doublure)")
+if cmd == "appareils" and not FONDER:
+    sortir(0, json_sortie(appareils_vue()))
+if cmd == "demandes":
+    sortir(0, json_sortie({"demandes": SCENARIO.get("demandes", DEMANDES)}))
+if cmd in ("approuver", "revoquer") or FONDER:
+    import base64
+    import select
+    if cles_fd is None:
+        perso_sans_session()  # le rechiffrement lit le perso : la vraie CLI passerait par l'enclave (et la fondation lit k_site)
+    if FONDER:
+        # Comme la vraie CLI (fondation.py) : un plan, et une chaîne PAS ENCORE fondée (le scénario `appareils` dit `adopte: false`).
+        if not opt("--plan"):
+            sortir(2, erreur="usage : coffre appareils fonder --plan <fichier> [--sans-rechiffrer] --demande-fd N --signature-fd M")
+        if appareils_vue().get("adopte"):
+            sortir(2, erreur="la chaîne est déjà fondée sur cet appareil (doublure)")
+        JOURNAL["plan"] = opt("--plan")
+    try:
+        fd_d, fd_s = int(opt("--demande-fd", "-1")), int(opt("--signature-fd", "-1"))
+    except ValueError:
+        sortir(2, erreur="--demande-fd / --signature-fd : numéros attendus")
+    JOURNAL["fd_demande"], JOURNAL["fd_signature"] = type_fd(fd_d), type_fd(fd_s)
+    if fd_d == fd_s or type_fd(fd_d) not in ("fifo", "socket") or type_fd(fd_s) not in ("fifo", "socket"):
+        sortir(2, erreur="--demande-fd N et --signature-fd M : deux tubes distincts")
+    falsifier = SCENARIO.get("falsifier")
+    ref = args[1] if len(args) > 1 else ""
+    if cmd == "approuver":
+        d = next((x for x in DEMANDES if ref in (x["id"], x["nom"])), None)
+        if d is None or not d["valide"]:
+            sortir(2, erreur="demande inconnue ou invalide (doublure)")
+        nom, code, operation = d["nom"], d["code"], "ajout"
+        caps = sorted(set((opt("--capacites") or ",".join(d["capacites_demandees"])).split(",")))
+        JOURNAL["capacites"] = caps
+    elif FONDER:
+        # Comme la vraie demande de `fondation.py` (P7c) : registre v1 et autorités TIRÉS DU PLAN, transition 1 de type
+        # « ajout » qui PORTE les autorités (`autorites_b64`, l'ancre), demande qui annonce le geste « fondation », sans
+        # code. Les falsifications propres à la fondation altèrent UNE chose par rapport au plan montré.
+        try:
+            with open(opt("--plan"), "rb") as f:
+                plan = json.loads(f.read(64 * 1024 + 1))
+            autorites = [{"nom": a["nom"], "cle": a["cle"], "portee": a["portee"]} for a in plan["autorites"]]
+            fiches = {n: {"ssh": a["ssh"], "age": a["age"], "capacites": sorted(set(a["capacites"])), "actif": a["actif"]}
+                      for n, a in plan["appareils"].items()}
+        except (OSError, ValueError, KeyError, TypeError):
+            sortir(2, erreur="--plan : fichier illisible ou forme inattendue (doublure)")
+        if falsifier == "appareil_en_plus":
+            fiches["intrus"] = {"ssh": "ssh-ed25519 AAAAINTRUS", "age": "age1" + "i" * 58, "capacites": ["lire:perso"],
+                                "actif": True}
+        if falsifier == "capacite_changee":
+            premier = sorted(fiches)[0]
+            fiches[premier]["capacites"] = sorted(set(fiches[premier]["capacites"]) ^ {"autoriser"})
+        if falsifier == "ancre":
+            autorites = list(reversed(autorites))  # mêmes autorités, autre ordre : autres octets, autre ancre
+
+        def canon_ascii(objet):  # `registre._canon`, à l'octet près (ensure_ascii=True)
+            return (json.dumps(objet, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+        octets_aut = canon_ascii({"format": 1, "autorites": autorites})
+        registre = canon_ascii({"format": 1, "version": 1, "precedent": None, "appareils": fiches})
+        rechiffrement = {"perso": 3, "infra": 40}
+        signes = sorted(rechiffrement) + (["serveur"] if falsifier == "magasin_en_plus" else [])
+        transition = canon_ascii({"format": 2, "n": 1, "type": "ajout", "precedent": None,
+                                  "avant": {"blobs": {}, "autorites": None, "registre": None, "site": None},
+                                  "apres": {"blobs": {}, "autorites": empreinte_blob(octets_aut),
+                                            "registre": empreinte_blob(registre), "site": "5" * 40},
+                                  "rechiffrement": {m: "6" * 40 for m in signes},
+                                  "autorites_b64": base64.b64encode(octets_aut).decode()})
+        nom, code, operation = "fondation", None, "fondation"
+    else:
+        a = next((x for x in APPAREILS["appareils"] if x["nom"] == ref and x["actif"]), None)
+        if a is None:
+            sortir(2, erreur="« %s » n'est pas un appareil actif du registre (doublure)" % ref)
+        nom, code, operation, caps = ref, None, "revocation", a["capacites"]
+    if not FONDER:
+        rechiffrement = {"infra": 40}
+        fiche = {"ssh": "ssh-ed25519 AAAADOUBLURE", "age": "age1" + "d" * 58,
+                 "capacites": (sorted(caps + ["journal"]) if falsifier == "capacites"
+                               else caps[1:] if falsifier == "capacites_en_moins" else caps),
+                 "actif": (operation == "ajout") != (falsifier == "actif")}
+        registre = canon({"format": 1, "version": 2, "precedent": "0" * 64,
+                          "appareils": {("autre" if falsifier == "registre_nom" else nom): fiche}})
+        lien = "0" * 40 if falsifier == "lien" else empreinte_blob(registre)
+        transition = canon({"format": 1, "n": 2, "type": "rotation" if falsifier == "type" else operation,
+                            "precedent": "0" * 64, "avant": {"blobs": {}, "autorites": "1" * 40, "registre": "2" * 40},
+                            "apres": {"blobs": {}, "autorites": "1" * 40, "registre": lien}, "rechiffrement": {}})
+    a_signer = []
+    for n, espace, octets in (("registre", "coffre-registre", registre), ("transition", "coffre-transition", transition)):
+        donnee = donnee_sshsig(espace, octets + (b"!" if falsifier == "donnee" and n == "transition" else b""))
+        a_signer.append({"nom": n, "espace": espace, "octets_b64": base64.b64encode(octets).decode(),
+                         "donnee_b64": base64.b64encode(donnee).decode()})
+    demande = {"format": 1, "operation": "revocation" if falsifier == "operation" and operation == "ajout" else operation,
+               "libelle": "doublure", "nom": "autre" if falsifier == "nom" else nom,
+               "code": "ZZZZZZZZ" if falsifier == "code" and code else code,
+               "autorites": ["autre-mac"] if falsifier == "autorites" else ["mac-se"],
+               "rechiffrement": rechiffrement, "a_signer": a_signer}
+    if falsifier == "cle_en_trop":
+        demande["en_trop"] = 1
+    JOURNAL["a_signer"] = [{"nom": x["nom"], "donnee_b64": x["donnee_b64"]} for x in a_signer]
+    if falsifier == "mort":
+        sortir(3, erreur="hôte injoignable avant toute demande (doublure)")
+    if falsifier != "rien":
+        os.write(fd_d, (json.dumps(demande, separators=(",", ":")) + "\n").encode())
+    os.close(fd_d)  # la fin du flux dit que la demande est complète
+    recu, fin = b"", time.monotonic() + float(SCENARIO.get("borne_signature", 60))
+    while b"\n" not in recu:
+        reste = fin - time.monotonic()
+        if reste <= 0 or not select.select([fd_s], [], [], reste)[0]:
+            sortir(3, erreur="signature non reçue dans le délai : rien n'a été envoyé")
+        m = os.read(fd_s, 65536)
+        if not m:
+            break
+        recu += m
+    os.close(fd_s)
+    try:
+        reponse = json.loads(recu.split(b"\n", 1)[0].decode())
+    except ValueError:
+        sortir(3, erreur="l'autorité n'a rien signé (fermeture sans réponse) : rien n'a été envoyé")
+    JOURNAL["reponse"] = reponse
+    if reponse == {"refus": True}:
+        sortir(7, erreur="l'autorité a refusé de signer : rien n'a été envoyé")
+    if FONDER:
+        if MES_ACTIF:  # les FAITS changent : le dépôt est fondé et adopté ; le temps R est fini, ou à reprendre (--sans-rechiffrer)
+            faits = mes_charger()
+            faits["depot_fonde"] = faits["adoptee"] = True
+            faits["ancre"] = ancre_groupee(octets_aut)
+            faits["rech"] = ({"perso": [0, 3], "infra": [0, 40], "serveur": [0, 5]} if "--sans-rechiffrer" in args
+                             else {"perso": [3, 3], "infra": [40, 40], "serveur": [5, 5]})
+            mes_ecrire(faits)
+        sortir(0, b"", "chaîne fondée : transition 1 publiée et adoptée (doublure)\n")
+    if MES_ACTIF and cmd == "approuver":
+        faits = mes_charger()
+        faits["inscrits"] = sorted(set(faits["inscrits"]) | {nom})
+        mes_ecrire(faits)
+    sortir(0, ("transition 2 publiée et adoptée (%s %s)\nsynchroniseur de l'hôte : registre appliqué\n"
+               % (operation, nom)).encode())
+
+cible = opt("--target")
+if cible == "perso" and cles_fd is None:
+    perso_sans_session()
+if cmd in ("site-add", "site-find", "site-comptes", "site-remplir", "reconcile") and cles_fd is None:
+    perso_sans_session()
+
+if cmd in ("site-comptes", "site-remplir"):
+    # La règle du site est celle de la vraie CLI (tests/test_remplissage.py) ; ici, seule la page « banque » en est une.
+    demande = json.loads(lire_stdin())
+    if demande["cadres"] != ["https://banque-exemple.test"]:
+        sortir(2, erreur="nom refusé : cadre d'un autre site")
+    if cmd == "site-comptes":
+        sortir(0, json_sortie({"site": "banque-exemple.test", "comptes": [
+            {"id": "a" * 32, "identifiant": "alice@exemple.test", "hote": "banque-exemple.test", "exact": True}]}))
+    sortir(0, json_sortie({"identifiant": "alice@exemple.test", "mot_de_passe": "valeur-remplie-de-test"}))
+
+if cmd == "logins":
+    sortir(0, json_sortie(LOGINS_PERSO if cible == "perso" else LOGINS_PRO))
+if cmd == "reveal":
+    i = opt("--id", "")
+    sortir(0, ("valeur-de-test-" + i[:6] + "\n").encode())
+if cmd == "history":
+    sortir(0, json_sortie(HISTOIRE))
+if cmd == "set":
+    i = opt("--id", "")
+    champs = json.loads(lire_stdin() or b"{}") if "--champs-stdin" in args else {}
+    JOURNAL["cles_champs"] = sorted(champs)
+    deplace = cible == "perso" and ("username" in champs or "url" in champs)
+    nouvel = hashlib.md5(("deplace-" + i).encode()).hexdigest() if deplace else i
+    sortir(0, json_sortie({"id": nouvel, "deplace": deplace}), "✓ entrée mise à jour")
+if cmd == "delete":
+    sortir(0, b"", "✓ entrée supprimée")
+if cmd == "site-add":
+    champs = json.loads(lire_stdin() or b"{}")
+    JOURNAL["cles_champs"] = sorted(champs)
+    # Comme la vraie CLI (principal.py) : `{"id", "cree"}` sur stdout, la phrase humaine sur stderr.
+    maj = SCENARIO.get("site_add") == "maj"
+    ident = hashlib.md5(json.dumps(sorted(champs)).encode()).hexdigest()
+    sortir(0, json_sortie({"id": ident, "cree": not maj}), "coffre : ✓ site " + ("mis à jour" if maj else "ajouté"))
+if cmd == "site-find":
+    # La règle de recherche_perso (commandes.py) : sous-chaîne, capitales ASCII abaissées, 25 au plus.
+    # `--requete-stdin` comme la vraie CLI (la requête hors d'argv) ; la forme positionnelle reste.
+    if "--requete-stdin" in args:
+        q = (lire_stdin() or b"").decode("utf-8").strip()
+    else:
+        q = args[1] if len(args) == 2 else ""
+    if len(q) < 2:
+        sortir(2, erreur="usage : coffre site-find <requête ≥ 2 caractères>")
+    bas = lambda t: "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in t)
+    trouves = [{k: l[k] for k in ("id", "name", "username", "url")} for l in LOGINS_PERSO
+               if bas(q) in bas("%s %s %s" % (l["name"], l["url"], l["username"]))][:25]
+    sortir(0, json_sortie(trouves))
+if cmd == "mode" and args[1:] == ["--json"]:
+    sortir(0, json_sortie({"mode": None if SCENARIO.get("neuf") else "seul", "hote": None}))
+if cmd == "mode":
+    sortir(0, b"mode client\n")
+if cmd == "cles" and args[1:] == ["papier"]:
+    sortir(0, json_sortie({"cle": "AGE-SECRET-KEY-1" + "Q" * 58, "destinataire": "age1" + "q" * 58}))
+if cmd == "cles" and args[1:2] == ["creer"]:
+    sortir(0, "Publiés et vérifiés à la tête du dépôt.\n".encode())
+if cmd == "reconnaitre":
+    lire_stdin()
+    sortir(0, json_sortie(SCENARIO.get("connue", [])))
+if cmd == "add":
+    lire_stdin()
+    if SCENARIO.get("add") == "existe" and "--force" not in args:
+        sortir(1, erreur="ce champ existe déjà : --force pour le remplacer")
+    sortir(0, b"", "✓ enregistré dans le coffre")
+if cmd == "reconcile" and "--importer-stdin" in args:
+    choisis = json.loads(lire_stdin())["comptes"]
+    sortir(0, json_sortie({"ok": True, "importes": len(choisis), "inchanges": 0, "refuses": []}))
+if cmd == "reconcile":
+    sortir(0, json_sortie({"ok": True, "target": "perso",
+                           "counts": {"identical": 41, "different": 1, "onlyChrome": 3, "onlyCoffre": 7,
+                                      "chromeTotal": 46, "coffreTotal": 50},
+                           "different": [{"name": "https://forum.exemple", "username": "alice", "url": "https://forum.exemple"}],
+                           "onlyChrome": [{"name": "https://%s/login" % h, "username": "alice@exemple.fr", "url": "https://%s/login" % h}
+                                          for h in ("boutique.exemple", "banque.exemple", "velo.exemple")],
+                           "onlyCoffre": []}))
+if cmd == "sante-fuites":
+    # Avancement (--progression) comme la vraie CLI : des lignes `progression <phase> <faits>
+    # <total>` sur stderr, PENDANT le travail. Une ligne est coupée en deux écritures séparées par
+    # une pause (l'app ne doit transmettre que des lignes complètes), un avertissement ordinaire est
+    # mêlé (il ne doit pas devenir un avancement), et le rapport ne sort qu'après une pause (l'app
+    # doit avoir vu l'avancement AVANT la fin).
+    if "--progression" in sys.argv:
+        def _err(t):
+            sys.stderr.write(t)
+            sys.stderr.flush()
+        _err("progression repris 1 3\n")
+        _err("avertissement : dernier fetch réussi il y a 2 h\n")
+        _err("progression lec")
+        time.sleep(0.3)
+        _err("ture 2 2\nprogression hibp 1 2\n")
+        _err("progression hibp 2 2\n")
+        time.sleep(0.6)
+    # Un rapport de TEST (clés fermées de RapportFuites) : un fuité, un sûr, un en erreur réseau —
+    # jamais un mot de passe ni un hash (la vraie CLI n'en met pas non plus dans ce JSON). Les ids
+    # dépendent de la cible, comme en vrai (deux magasins n'ont jamais les mêmes identifiants).
+    p = "a" if cible == "perso" else "b"
+    sortir(0, json_sortie({
+        "cible": cible, "total": 3, "fuites": 1, "erreurs": 1, "repris": 1,
+        "entrees": [
+            {"id": p + "1" * 31, "name": "banque-exemple.test", "username": "alice@exemple.test",
+             "fuites": 1523, "statut": "verifie", "verifie_le": "2026-09-30T00:00:00Z"},
+            {"id": p + "2" * 31, "name": "forum.exemple", "username": "alice_atelier",
+             "fuites": 0, "statut": "verifie", "verifie_le": "2026-09-01T00:00:00Z"},
+            {"id": p + "3" * 31, "name": "impots.exemple.test", "username": "",
+             "fuites": None, "statut": "erreur_reseau", "verifie_le": None},
+        ]}))
+sortir(2, erreur="doublure : commande inconnue")

@@ -1,0 +1,14 @@
+#!/usr/bin/python3 -I
+"""coffre-mcp — le serveur MCP du coffre pour CET appareil (stdio). Interpréteur ÉPINGLÉ (/usr/bin/python3, mode isolé -I :
+ni PYTHONPATH, ni site-packages de l'utilisateur ne peuvent substituer un module), chemins résolus depuis l'emplacement
+RÉEL du script (le lien ~/.local/bin/coffre-mcp pointe vers le paquet installé). Même modèle que `coffre` ; docs/MCP.md."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+_ICI = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [_ICI, os.path.join(os.path.dirname(_ICI), "lib", "identite")]
+
+from coffre_mcp.principal import main  # noqa: E402
+
+sys.exit(main())

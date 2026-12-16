@@ -1,0 +1,485 @@
+#!/usr/bin/python3 -I
+"""Installateur de la CLI du coffre (R10) — depuis un commit PUBLIÉ, jamais depuis un dossier
+synchronisé.
+
+    installer --commit <sha40> [--chrome]
+    installer --commit <sha40> --sans-basculer
+    installer --activer <sha40> [--chrome]
+    installer --commit <sha40> --reglages-admin <fichier>     (ou --activer <sha40> --reglages-admin <fichier>)
+
+`--reglages-admin` (revue AVAL R4) pose `~/Library/Application Support/Coffre/admin.json` : les commandes d'administration
+(file des demandes, publication des clés, enrôlement) que Coffre.app ne peut pas passer par l'environnement. Le fichier
+source est celui que l'utilisateur a écrit (JSON {"format":1, <clés connues>}, mode 600) ; le PAQUET le valide (schéma fermé), puis
+l'installateur le copie en mode 600 par renommage atomique, avant toute bascule.
+
+Pourquoi : l'ancienne CLI s'exécutait depuis un dossier de scripts synchronisé avec le serveur
+dans les deux sens (S1) ; le dépôt de code lui-même vivait sur un volume externe,
+synchronisé lui aussi, `.git` compris. Vérifier une copie contre ce `.git`, c'est la vérifier
+contre un contenu que le serveur peut choisir. D'où :
+
+1. la source est LE dépôt publié, https://github.com/atelier-sam/coffre (que le serveur ne peut pas
+   écrire), et la branche est `main`. AUCUN réglage ne les change : ni option, ni variable
+   d'environnement (l'installateur ne lit que HOME, un banc le vérifie). Une variable de banc
+   laissait passer une autre source à qui la posait (re-revue Codex du 2026-09-28) : les bancs
+   chargent désormais ce fichier par cli/tests/lanceur_installer.py, qui n'est jamais installé.
+   Une source locale sous /Volumes ou dans le dossier de notes de l'utilisateur reste REFUSÉE (défense en profondeur) ;
+2. le commit doit être ANCÊTRE de `main` publiée : un commit poussé ailleurs n'est pas publié ;
+3. `cli/` et `lib/identite/` (sans bancs) sont extraits par `git archive` dans
+   ~/.local/share/coffre/<commit>/, un MANIFESTE.json (sha256 de chaque fichier) est écrit, le
+   paquet passe en lecture seule — `coffre diagnostic` le revérifie à chaque appel ;
+4. fumée sous l'interpréteur épinglé (/usr/bin/python3), PUIS bascule atomique du lien
+   ~/.local/bin/coffre ; la version précédente reste installée (`--activer` pour revenir) ;
+   le lien ~/.local/bin/coffre-mcp (serveur MCP de l'appareil, docs/MCP.md) suit le MÊME paquet,
+   basculé juste avant `coffre` ; un paquet qui n'a pas `cli/coffre-mcp` (antérieur à la phase P7)
+   laisse ce lien tel quel — le serveur pilote la CLI voisine de SON paquet, il reste cohérent ;
+5. `--chrome` réécrit le manifeste de l'hôte natif `com.atelier.coffre.json` vers le paquet.
+
+INSTALLER SANS BASCULER (`--sans-basculer`) : extraction, manifeste, lecture seule et fumée, mais
+NI le lien ~/.local/bin/coffre NI le manifeste Chrome ne sont touchés — `coffre` reste l'ANCIENNE
+CLI pour ses ~79 appelants, pendant que la cérémonie et la fusion se jouent par le paquet :
+
+    <paquet>/cli/coffre cles initialiser …      (le chemin du paquet est imprimé)
+    installer --activer <sha40>                 (la bascule, plus tard, après la parité R21)
+
+REVENIR À L'ANCIENNE CLI après une bascule (`--activer` n'accepte qu'un paquet) : chaque bascule
+écrit dans ~/.local/share/coffre/installations.log la cible PRÉCÉDENTE du lien et le geste exact
+qui la rétablit, par renommage atomique (jamais `ln -sfn`, qui supprime puis recrée) :
+
+    ln -s '<précédent>' ~/.local/bin/coffre.retour && mv -fh ~/.local/bin/coffre.retour ~/.local/bin/coffre
+
+(le `retour=` de la ligne la plus récente ; `-h` : ne jamais suivre un lien vers un dossier).
+
+Aucun secret n'est lu ni écrit. Le HOME est celui de l'environnement (les bancs en posent un
+jetable ; l'installateur ne vise jamais un chemin codé en dur).
+"""
+import hashlib
+import io
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+SOURCE_PUBLIEE = "https://github.com/atelier-sam/coffre"
+BRANCHE_PUBLIEE = "main"
+EXTENSION_CHROME = "chrome-extension://cjhheajljcaondfpolbpfihgpbeaffib/"
+SHA = re.compile(r"[0-9a-f]{40}")
+GIT = "/usr/bin/git"
+PYTHON = "/usr/bin/python3"
+CHEMINS = ["cli", "lib/identite", "service/coffre_service", ":(exclude)cli/tests", ":(exclude)lib/identite/tests",
+           ":(exclude)lib/identite/outils"]
+EXECUTABLES = ("cli/coffre", "cli/coffre-mcp", "cli/coffre-native-host", "cli/installer")
+
+
+class Refus(Exception):
+    pass
+
+
+def maison():
+    h = os.environ.get("HOME")
+    if not h:
+        raise Refus("HOME non défini")
+    return h
+
+
+def racine_paquets():
+    return os.path.join(maison(), ".local", "share", "coffre")
+
+
+def lien_cli():
+    return os.path.join(maison(), ".local", "bin", "coffre")
+
+
+def lien_mcp():
+    return os.path.join(maison(), ".local", "bin", "coffre-mcp")
+
+
+def manifeste_chrome():
+    return os.path.join(maison(), "Library", "Application Support", "Google", "Chrome", "NativeMessagingHosts",
+                        "com.atelier.coffre.json")
+
+
+def _git(*args, depot=None, env=None):
+    e = {"PATH": "/usr/bin:/bin", "HOME": maison(), "GIT_TERMINAL_PROMPT": "0", "LANG": "C"}
+    if env:
+        e.update(env)
+    argv = [GIT] + (["--git-dir=" + depot] if depot else []) + ["-c", "core.hooksPath=/dev/null"] + list(args)
+    r = subprocess.run(argv, capture_output=True, env=e, timeout=600)
+    if r.returncode != 0:
+        derniere = (r.stderr.decode("utf-8", "replace").strip().splitlines() or ["?"])[-1]
+        raise Refus("git %s : %s" % (args[0], derniere[:200]))
+    return r.stdout
+
+
+def verifier_source(source):
+    if "://" not in source and not source.startswith("git@"):
+        reel = os.path.realpath(os.path.expanduser(source))
+        brain = os.path.realpath(os.path.join(maison(), "Brain"))  # les DEUX côtés résolus (/var → /private/var)
+        if reel.startswith("/Volumes/") or reel == brain or reel.startswith(brain + "/"):
+            raise Refus("source locale dans un dossier synchronisé (%s) : installer depuis le dépôt PUBLIÉ" % reel)
+    return source
+
+
+def empreintes(racine):
+    sortie = {}
+    for base, dossiers, fichiers in os.walk(racine):
+        dossiers[:] = sorted(d for d in dossiers if d != "__pycache__")
+        for f in sorted(fichiers):
+            p = os.path.join(base, f)
+            rel = os.path.relpath(p, racine)
+            if rel == "MANIFESTE.json":
+                continue
+            with open(p, "rb") as h:
+                sortie[rel] = hashlib.sha256(h.read()).hexdigest()
+    return sortie
+
+
+def manifeste_conforme(paquet):
+    try:
+        with open(os.path.join(paquet, "MANIFESTE.json")) as f:
+            m = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return m.get("fichiers") == empreintes(paquet)
+
+
+def lecture_seule(racine):
+    for base, dossiers, fichiers in os.walk(racine, topdown=False):
+        for f in fichiers:
+            p = os.path.join(base, f)
+            rel = os.path.relpath(p, racine)
+            os.chmod(p, 0o555 if rel in EXECUTABLES else 0o444)
+        for d in dossiers:
+            os.chmod(os.path.join(base, d), 0o555)
+    os.chmod(racine, 0o555)
+
+
+def extraire(source, commit, branche):
+    # Extraction À CÔTÉ de la destination (même dossier parent) : le renommage final est atomique.
+    os.makedirs(racine_paquets(), exist_ok=True)
+    temporaire = tempfile.mkdtemp(prefix=".installation-", dir=racine_paquets())
+    try:
+        depot = os.path.join(temporaire, "source.git")
+        _git("init", "--quiet", "--bare", depot)
+        _git("fetch", "--no-tags", "--quiet", source, "+refs/heads/%s:refs/publie/%s" % (branche, branche), depot=depot)
+        try:
+            _git("cat-file", "-e", commit + "^{commit}", depot=depot)
+        except Refus:
+            raise Refus("commit %s absent de la branche publiée %s" % (commit[:12], branche)) from None
+        try:
+            _git("merge-base", "--is-ancestor", commit, "refs/publie/" + branche, depot=depot)
+        except Refus:
+            raise Refus("commit %s NON publié : pas ancêtre de %s" % (commit[:12], branche)) from None
+        archive = _git("archive", "--format=tar", commit, "--", *CHEMINS, depot=depot)
+        destination = os.path.join(temporaire, "paquet")
+        os.makedirs(destination)
+        with tarfile.open(fileobj=io.BytesIO(archive)) as t:
+            for membre in t.getmembers():
+                if membre.name.startswith("/") or ".." in membre.name.split("/") or not (membre.isfile() or membre.isdir()):
+                    raise Refus("archive refusée : entrée %r" % membre.name)
+            t.extractall(destination)
+        return temporaire, destination
+    except BaseException:
+        shutil.rmtree(temporaire, ignore_errors=True)
+        raise
+
+
+# Les modules de la CLI que `coffre help` n'importe PAS : ceux que `principal` charge à la demande (`deposer`, `journal`,
+# `reconcile`, `diagnostic`, `rechiffrer`, `appareils`, `enrolement`, `approbation`, `ceremonie`, `secours`, `session`…) et
+# `portes` (la porte APPAREIL du perso, importée dans `Contexte.cles_perso` pour éviter un import circulaire) et
+# `fondation`. Un paquet qui en aurait un cassé passerait la fumée de `help` et n'échouerait que le jour où la commande
+# est lancée (R19 : seuls `portes` et `fondation` étaient visés). On importe donc TOUS les modules du paquet, ICI, sous
+# l'interpréteur épinglé : lister les fichiers présents plutôt qu'une liste à tenir à la main, sinon le prochain module
+# à la demande échapperait à la fumée comme ceux-ci. Un paquet plus ancien a moins de fichiers (retour arrière
+# légitime) : un fichier absent n'est pas un fichier cassé, comme `coffre-mcp` plus bas.
+RX_NOM_DE_MODULE = re.compile(r"[a-z][a-z0-9_]*")
+
+
+def modules_a_la_demande(paquet):
+    try:
+        noms = os.listdir(os.path.join(paquet, "cli", "coffre_cli"))
+    except OSError:
+        return []
+    return sorted(n[:-3] for n in noms if n.endswith(".py") and RX_NOM_DE_MODULE.fullmatch(n[:-3]))
+
+
+IMPORTER = ("import importlib, os, sys\n"
+            "sys.dont_write_bytecode = True\n"  # le paquet est en lecture seule
+            "cli = sys.argv[1]\n"
+            "sys.path[:0] = [cli, os.path.join(os.path.dirname(cli), 'lib', 'identite')]\n"
+            "casses = []\n"
+            # BaseException : un module qui fait `raise SystemExit(3)` à l'import est cassé comme un autre. On les essaie
+            # TOUS : un module qui en importe un cassé échoue aussi, et seule la liste complète nomme la vraie cause.
+            "for nom in sys.argv[2:]:\n"
+            "    try:\n"
+            "        importlib.import_module('coffre_cli.' + nom)\n"
+            "    except BaseException:\n"
+            "        casses.append(nom)\n"
+            "sys.stderr.write(''.join('MODULE-CASSE ' + nom + '\\n' for nom in casses))\n"
+            "sys.exit(1 if casses else 0)\n")
+
+
+def fumee(paquet):
+    r = subprocess.run([PYTHON, "-I", os.path.join(paquet, "cli", "coffre"), "help"], capture_output=True, timeout=120,
+                       env={"PATH": "/usr/bin:/bin", "HOME": maison()})
+    if r.returncode != 0 or b"coffre <service> <champ>" not in r.stdout:
+        raise Refus("fumée du paquet en échec (code %d) : lien NON basculé" % r.returncode)
+    presents = modules_a_la_demande(paquet)
+    if presents:
+        r = subprocess.run([PYTHON, "-I", "-c", IMPORTER, os.path.join(paquet, "cli")] + presents, capture_output=True,
+                           timeout=120, env={"PATH": "/usr/bin:/bin", "HOME": maison()}, stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            casses = [m.decode() for m in re.findall(rb"^MODULE-CASSE ([a-z0-9_]+)$", r.stderr, re.M)]
+            raise Refus("fumée des modules %s en échec (code %d) : lien NON basculé"
+                        % (", ".join(casses) or "?", r.returncode))
+    mcp = os.path.join(paquet, "cli", "coffre-mcp")
+    if os.path.exists(mcp):
+        # `--aide` ne lance AUCUNE CLI ni réseau : la fumée prouve que les modules du paquet s'importent.
+        r = subprocess.run([PYTHON, "-I", mcp, "--aide"], capture_output=True, timeout=120,
+                           env={"PATH": "/usr/bin:/bin", "HOME": maison()}, stdin=subprocess.DEVNULL)
+        if r.returncode != 0 or b"usage : coffre-mcp" not in r.stdout:
+            raise Refus("fumée de coffre-mcp en échec (code %d) : lien NON basculé" % r.returncode)
+
+
+# Les réglages d'administration (revue AVAL R4) : Coffre.app ne passe à la CLI que HOME, PATH et LANG, donc les commandes
+# qui atteignent l'hôte (file des demandes, publication des clés, enrôlement) ne peuvent pas lui venir de l'environnement.
+# La CLI les lit aussi dans `<état>/admin.json` (config.py : `lire_reglages_admin`, schéma fermé, propriété de l'utilisateur,
+# mode 600). L'installateur POSE ce fichier à partir d'un fichier que l'utilisateur a écrit, après l'avoir fait valider par le code
+# du PAQUET (la seule définition du schéma), sous l'interpréteur épinglé. Il ne l'invente jamais et ne le lit pas ailleurs.
+VALIDER_REGLAGES = ("import os, sys\n"
+                    "sys.dont_write_bytecode = True\n"
+                    "cli = sys.argv[1]\n"
+                    "sys.path[:0] = [cli, os.path.join(os.path.dirname(cli), 'lib', 'identite')]\n"
+                    "from coffre_cli import config\n"
+                    "from coffre_cli.codes import ErreurCoffre\n"
+                    "try:\n"
+                    "    config.lire_reglages_admin(sys.argv[2])\n"
+                    "except ErreurCoffre as e:\n"
+                    "    sys.stderr.write(e.message + '\\n')\n"
+                    "    sys.exit(3)\n")
+REGLAGES_ADMIN_TAILLE_MAX = 8192  # la même borne que config.py ; le paquet la revérifie
+
+
+def etat_coffre():
+    """L'état par défaut de la CLI — le seul que Coffre.app lui donne (HOME seul) ; l'installateur ne lit que HOME."""
+    return os.path.join(maison(), "Library", "Application Support", "Coffre")
+
+
+def valider_reglages_admin(paquet, chemin):
+    r = subprocess.run([PYTHON, "-I", "-c", VALIDER_REGLAGES, os.path.join(paquet, "cli"), chemin], capture_output=True,
+                       timeout=120, env={"PATH": "/usr/bin:/bin", "HOME": maison()}, stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise Refus("réglages d'administration refusés : %s" % (r.stderr.decode("utf-8", "replace").strip() or
+                                                              "code %d" % r.returncode))
+
+
+def poser_reglages_admin(paquet, source):
+    """`<état>/admin.json` := le contenu de `source`, LU UNE FOIS, validé par le paquet SOUS FORME DE COPIE, puis posé par
+    renommage de cette copie (revue AVAL-2 N2). Valider `source` puis la rouvrir laissait une fenêtre : un fichier remplacé
+    entre les deux était posé tel quel, et le contrôle d'après arrivait quand `admin.json` était déjà en place. Ici ce qui
+    est posé est, octet pour octet, ce que le paquet a validé ; un refus ne laisse ni fichier posé ni temporaire. Mode 600,
+    jamais d'écriture partielle, jamais un lien suivi."""
+    if not os.path.lexists(source):
+        raise Refus("réglages d'administration : fichier introuvable")
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            # La provenance se juge sur le DESCRIPTEUR ouvert (une copie neuve appartient toujours à l'utilisateur, en 600 :
+            # le paquet ne peut plus juger de la source elle-même, c'est donc ici que se refuse un fichier modifiable par
+            # d'autres comptes ou qui n'est pas le sien — mêmes règles que `config.lire_reglages_admin`).
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise Refus("réglages d'administration refusés : fichier ordinaire attendu")
+            if st.st_uid != os.geteuid():
+                raise Refus("réglages d'administration refusés : le fichier doit appartenir à l'utilisateur qui lance l'installateur")
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                raise Refus("réglages d'administration refusés : mode %o : 600 exigé (chmod 600)" % stat.S_IMODE(st.st_mode))
+            contenu = os.read(fd, REGLAGES_ADMIN_TAILLE_MAX + 1)  # un octet de plus que la borne : le paquet la refuse
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Refus("réglages d'administration : fichier illisible") from None
+    etat = etat_coffre()
+    os.makedirs(etat, mode=0o700, exist_ok=True)
+    chemin = os.path.join(etat, "admin.json")
+    tmp = "%s.tmp-%d" % (chemin, os.getpid())
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(fd, contenu)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        # Le mode exact (600) et la propriété sont des conditions du paquet : la copie les a, comme le fichier posé.
+        valider_reglages_admin(paquet, tmp)
+        os.replace(tmp, chemin)
+    except BaseException:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        raise
+    journaliser("reglages-admin poses=%s" % chemin)
+
+
+def geste_de_retour(precedent, lien=None):
+    """La commande EXACTE qui rétablit le lien précédent (renommage atomique)."""
+    lien = lien or lien_cli()
+    if precedent is None:
+        return "aucun lien précédent : rm %s" % shlex.quote(lien)
+    return "ln -s %s %s && mv -fh %s %s" % (shlex.quote(precedent), shlex.quote(lien + ".retour"),
+                                            shlex.quote(lien + ".retour"), shlex.quote(lien))
+
+
+def _lier(lien, cible):
+    """Bascule atomique de `lien` vers `cible` (jamais `ln -sfn`) ; rend la cible précédente."""
+    os.makedirs(os.path.dirname(lien), exist_ok=True)
+    precedent = os.readlink(lien) if os.path.islink(lien) else None
+    tmp = "%s.tmp-%d" % (lien, os.getpid())
+    os.symlink(cible, tmp)
+    os.replace(tmp, lien)
+    return precedent
+
+
+def journaliser(ligne):
+    os.makedirs(racine_paquets(), exist_ok=True)
+    with open(os.path.join(racine_paquets(), "installations.log"), "a") as f:
+        f.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), ligne))
+
+
+def basculer(paquet, chrome):
+    # coffre-mcp AVANT coffre : la ligne `actif=… retour=…` de `coffre` reste la DERNIÈRE du journal (geste de retour).
+    mcp = os.path.join(paquet, "cli", "coffre-mcp")
+    if os.path.exists(mcp):
+        avant = _lier(lien_mcp(), mcp)
+        journaliser("mcp actif=%s precedent=%s retour=%s" % (paquet, avant, geste_de_retour(avant, lien_mcp())))
+    else:
+        journaliser("mcp absent-du-paquet=%s lien-intact=%s" % (
+            paquet, os.readlink(lien_mcp()) if os.path.islink(lien_mcp()) else None))
+    precedent = _lier(lien_cli(), os.path.join(paquet, "cli", "coffre"))
+    journaliser("actif=%s precedent=%s retour=%s" % (paquet, precedent, geste_de_retour(precedent)))
+    if chrome:
+        ecrire_manifeste_chrome(paquet)
+
+
+def ecrire_manifeste_chrome(paquet):
+    chemin = manifeste_chrome()
+    origines = [EXTENSION_CHROME]
+    try:
+        with open(chemin) as f:
+            origines = json.load(f).get("allowed_origins") or origines
+    except (OSError, ValueError):
+        pass
+    os.makedirs(os.path.dirname(chemin), exist_ok=True)
+    contenu = {"name": "com.atelier.coffre", "description": "Coffre — capture d'identifiants (perso)",
+               "path": os.path.join(paquet, "cli", "coffre-native-host"), "type": "stdio",
+               "allowed_origins": origines}
+    tmp = chemin + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(contenu, f, indent=2)
+    os.replace(tmp, chemin)
+
+
+def installer(commit, source, branche, chrome, sans_basculer=False, reglages_admin=None):
+    if not SHA.fullmatch(commit or ""):
+        raise Refus("--commit : empreinte complète de 40 caractères hexadécimaux attendue")
+    verifier_source(source)  # défense en profondeur : jamais un dossier synchronisé
+    paquet = os.path.join(racine_paquets(), commit)
+    if os.path.isdir(paquet):
+        if not manifeste_conforme(paquet):
+            raise Refus("paquet %s déjà présent mais NON conforme à son manifeste : à examiner, rien n'est basculé"
+                        % commit[:12])
+    else:
+        temporaire, extrait = extraire(source, commit, branche)
+        try:
+            with open(os.path.join(extrait, "MANIFESTE.json"), "w") as f:
+                json.dump({"format": 1, "commit": commit, "source": source, "branche": branche,
+                           "installe": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "fichiers": empreintes(extrait)}, f, indent=1, sort_keys=True)
+            os.rename(extrait, paquet)
+            # lecture seule APRÈS le renommage : déplacer un dossier exige de pouvoir l'écrire
+            lecture_seule(paquet)
+        finally:
+            shutil.rmtree(temporaire, ignore_errors=True)
+    fumee(paquet)
+    if reglages_admin:
+        poser_reglages_admin(paquet, reglages_admin)  # AVANT la bascule : un fichier refusé ne laisse pas un lien neuf sans lui
+    if not sans_basculer:
+        basculer(paquet, chrome)
+    else:
+        lien = lien_cli()
+        journaliser("installe-sans-basculer paquet=%s lien-intact=%s" % (
+            paquet, os.readlink(lien) if os.path.islink(lien) else ("fichier" if os.path.exists(lien) else None)))
+    return paquet
+
+
+def activer(commit, chrome, reglages_admin=None):
+    paquet = os.path.join(racine_paquets(), commit or "")
+    if not SHA.fullmatch(commit or "") or not os.path.isdir(paquet):
+        raise Refus("version %s non installée" % (commit or "?")[:12])
+    if not manifeste_conforme(paquet):
+        raise Refus("paquet %s NON conforme à son manifeste : rien n'est basculé" % commit[:12])
+    fumee(paquet)
+    if reglages_admin:
+        poser_reglages_admin(paquet, reglages_admin)
+    basculer(paquet, chrome)
+    return paquet
+
+
+def main(argv):
+    opts = {}
+    drapeaux = set()
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--commit", "--activer", "--reglages-admin"):
+            if i + 1 >= len(argv):
+                raise Refus("%s attend une valeur" % a)
+            opts[a] = argv[i + 1]
+            i += 2
+        elif a in ("--chrome", "--sans-basculer"):
+            drapeaux.add(a)
+            i += 1
+        elif a in ("-h", "--help"):
+            sys.stdout.write(__doc__)
+            return 0
+        else:
+            raise Refus("argument inconnu")
+    sans_basculer = "--sans-basculer" in drapeaux
+    if sans_basculer and ("--chrome" in drapeaux or "--activer" in opts):
+        raise Refus("--sans-basculer ne touche NI le lien NI le manifeste Chrome : incompatible avec --chrome et --activer")
+    if "--activer" in opts:
+        paquet = activer(opts["--activer"], "--chrome" in drapeaux, reglages_admin=opts.get("--reglages-admin"))
+    elif "--commit" in opts:
+        # Lues AU MOMENT de l'appel : le lanceur des bancs remplace SOURCE_PUBLIEE dans SON
+        # chargement de ce fichier ; l'installateur, lui, n'a aucune entrée qui la change.
+        paquet = installer(opts["--commit"], SOURCE_PUBLIEE, BRANCHE_PUBLIEE, "--chrome" in drapeaux,
+                           sans_basculer=sans_basculer, reglages_admin=opts.get("--reglages-admin"))
+    else:
+        raise Refus("usage : installer --commit <sha40> [--chrome | --sans-basculer] [--reglages-admin <fichier>] "
+                    "| --activer <sha40> [--chrome] [--reglages-admin <fichier>]")
+    lien = lien_cli()
+    cible = os.readlink(lien) if os.path.islink(lien) else ("(fichier)" if os.path.exists(lien) else "(absent)")
+    if sans_basculer:
+        sys.stdout.write("coffre installé SANS bascule : %s\n"
+                         "lien INCHANGÉ : %s → %s\n"
+                         "cérémonie : %s cles initialiser …\n"
+                         "bascule, plus tard : installer --activer %s\n"
+                         % (paquet, lien, cible, os.path.join(paquet, "cli", "coffre"), os.path.basename(paquet)))
+    else:
+        sys.stdout.write("coffre installé : %s\nlien : %s → %s\n" % (paquet, lien, cible))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refus as e:
+        sys.stderr.write("installer : %s\n" % e)
+        sys.exit(2)

@@ -1,0 +1,13 @@
+#!/usr/bin/python3 -I
+"""Hôte de messagerie natif Chrome du coffre — point d'entrée (manifeste `com.atelier.coffre.json`).
+Interpréteur épinglé, mode isolé ; chemins résolus depuis l'emplacement réel du script."""
+import os
+import sys
+
+sys.dont_write_bytecode = True
+_ICI = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [_ICI, os.path.join(os.path.dirname(_ICI), "lib", "identite")]
+
+from coffre_cli.hote_natif import main  # noqa: E402
+
+sys.exit(main())

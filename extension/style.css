@@ -1,0 +1,48 @@
+/* Thème Graphite : les mêmes valeurs que docs/maquette-complete/jetons-produit.css et Couleurs.swift. Clair ici, sombre plus bas. */
+:root{
+  --fond:oklch(.995 .0024 270);--surface:oklch(.972 .008 270);--champ:oklch(.94 .008 270);--filet:oklch(.905 .008 270);
+  --encre:oklch(.23 .008 270);--encre-2:oklch(.36 .008 270);--attenue:oklch(.5 .008 270);
+  --accent:oklch(.55 .14 275);--accent-fonce:oklch(.5 .15 275);--accent-doux:oklch(.93 .042 275);--sur-accent:#fff;
+  --ok:oklch(.52 .13 150);--attention:oklch(.56 .12 70);--alerte:oklch(.55 .2 25);
+  --courbe:cubic-bezier(.2,0,0,1);color-scheme:light}
+:root.sombre{
+  --fond:oklch(.19 .008 270);--surface:oklch(.215 .008 270);--champ:oklch(.265 .008 270);--filet:oklch(.3 .008 270);
+  --encre:oklch(.93 .004 270);--encre-2:oklch(.82 .006 270);--attenue:oklch(.68 .008 270);
+  --accent:oklch(.7 .14 275);--accent-fonce:oklch(.77 .12 275);--accent-doux:oklch(.3 .05 275);--sur-accent:oklch(.16 .02 275);
+  --ok:oklch(.74 .15 150);--attention:oklch(.8 .13 75);--alerte:oklch(.7 .18 25);color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;background:transparent}
+body{font:13px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",sans-serif;color:var(--encre);-webkit-font-smoothing:antialiased}
+[hidden]{display:none!important}
+svg{flex:none;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
+button,input{font:inherit;color:inherit}
+.tuile{flex:none;width:32px;height:32px;border-radius:8px;display:grid;place-items:center;font-weight:650;font-size:15px;color:#fff;background:var(--c)}
+.tuile.p{width:26px;height:26px;border-radius:6px;font-size:13px}
+.g{flex:1;min-width:0}
+.t{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.s{font-size:12px;color:var(--attenue);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.icone{flex:none;width:26px;height:26px;border:0;border-radius:6px;background:none;color:var(--attenue);display:grid;place-items:center;padding:0;cursor:pointer}
+.icone:hover{background:color-mix(in oklch,var(--encre) 9%,transparent);color:var(--encre)}
+.bouton{height:28px;padding:0 12px;border:0;border-radius:7px;background:none;color:var(--encre-2);cursor:pointer;white-space:nowrap}
+.bouton:hover{background:color-mix(in oklch,var(--encre) 8%,transparent)}
+.bouton.principal{background:var(--accent);color:var(--sur-accent);font-weight:600}
+.bouton.principal:hover{background:color-mix(in oklch,var(--accent) 90%,var(--encre))}
+.bouton:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.ligne{display:grid;grid-template-columns:72px minmax(0,1fr);align-items:center;gap:8px}
+.ligne>label,.ligne>.nom{color:var(--attenue)}
+.champ{display:flex;align-items:center;height:30px;border-radius:7px;background:color-mix(in oklch,var(--champ) 72%,transparent);padding:0 4px 0 10px;gap:4px;min-width:0}
+.champ input{flex:1;min-width:0;width:100%;border:0;background:none;padding:0;height:100%;outline:none}
+.champ input::placeholder{color:var(--attenue)}
+.champ:focus-within{box-shadow:0 0 0 2px var(--accent)}
+.champ input::-webkit-calendar-picker-indicator{appearance:none;flex:none;width:26px;height:26px;margin:0;padding:0;cursor:pointer;opacity:1!important;background:var(--attenue);
+  mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center/14px no-repeat}
+.champ .neuf{font-size:11px;color:var(--attenue);padding-right:6px}
+.valeur{flex:1;min-width:0;font:12px/1.3 ui-monospace,"SF Mono",Menlo,monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.note{display:flex;gap:7px;font-size:12px;color:var(--attenue)}
+.note svg{margin-top:1px}
+.note.alerte{color:var(--alerte)}.note.ok{color:var(--ok)}
+.actions{display:flex;align-items:center;justify-content:flex-end;gap:6px}
+.roue{width:14px;height:14px;border-radius:50%;border:2px solid color-mix(in oklch,var(--accent) 30%,transparent);border-top-color:var(--accent);animation:tour .8s linear infinite}
+@keyframes tour{to{transform:rotate(1turn)}}
+@media (prefers-reduced-motion:reduce){.roue{animation-duration:2.4s}}

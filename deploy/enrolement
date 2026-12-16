@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+# ═══════════════════════════════════════════════════════════════════════════════════════
+# enrolement — le GUICHET des demandes d'accès d'un appareil neuf, et la FILE que lit l'approbateur
+# (docs/API.md § 7.4, FORMAT § 11.7, PLAN P4).
+#
+# Posé par le déploiement dans /boot/config/coffre/enrolement (persistant ; /root est en mémoire) et lancé par
+# `python3 -I` : /boot est un vfat sans bit d'exécution, et -I écarte les variables PYTHON* et le dossier
+# utilisateur. Python 3.9+, bibliothèque standard seule (comme deploy/synchroniseur).
+#
+#   guichet — commande FORCÉE d'une ligne `authorized_keys` d'ENRÔLEMENT, dont la clé privée est livrée avec le client :
+#       restrict,command="python3 -I /boot/config/coffre/enrolement guichet" ssh-ed25519 AAAA… coffre-enrolement
+#     Le client ne choisit que SSH_ORIGINAL_COMMAND et l'entrée standard. Admis, et RIEN d'autre :
+#       autorites   → `cles/autorites.json` de la branche `main`, tel quel (la CLI le juge contre l'ANCRE lue hors bande)
+#       deposer     → UNE ligne JSON {"demande_b64","signature"} (≤ 4 Kio) DÉPOSÉE dans le spool. Rien d'autre :
+#                     le guichet n'écrit jamais dans le dépôt et n'appelle jamais le service.
+#   file    — pour l'APPROBATEUR (ssh root du Mac) : {"demandes":[{id,depuis_s,origine,demande_b64,signature}]},
+#             les demandes expirées purgées d'abord.
+#
+# Le guichet ne vérifie PAS la preuve de possession : la CLI la vérifie à l'approbation, contre la clé proposée, et c'est
+# elle seule qui fait foi (une demande ne vaut jamais approbation). Il borne ce qu'un porteur de la clé d'enrôlement —
+# publique par construction — peut faire : la forme, au plus 20 demandes en attente, 3 dépôts par adresse source par
+# 15 minutes, aucun nom réservé ni déjà inscrit au registre ni déjà en attente, aucun nonce rejoué avant expiration.
+# L'expiration (15 minutes) est mesurée par l'HÔTE, à partir de SA date de dépôt, jamais d'une date de la demande.
+#
+# Codes de sortie :
+#   0   servi, déposé, file rendue
+#   75  l'hôte ne peut pas juger (dépôt ou spool illisible, verrou) : RIEN n'a été déposé
+#   77  refusé (message sur stderr) : verbe, forme, plafond, débit, nom, nonce
+#
+# Réglages pour les BANCS seulement : COFFRE_ENROLEMENT_RACINE (défaut /mnt/cache/appdata/coffre) et
+# COFFRE_ENROLEMENT_NOTIFIER (défaut : le script de notification du serveur). sshd ne transmet aucune variable du client
+# (aucun AcceptEnv sur le serveur, mesuré pour le portier), et `restrict` coupe le reste : le client ne les pose pas.
+# ═══════════════════════════════════════════════════════════════════════════════════════
+import base64
+import binascii
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+RACINE = os.environ.get("COFFRE_ENROLEMENT_RACINE", "/mnt/cache/appdata/coffre")
+NOTIFIER = os.environ.get("COFFRE_ENROLEMENT_NOTIFIER", "/usr/local/emhttp/webGui/scripts/notify")
+DEPOT = os.path.join(RACINE, "depot.git")
+SPOOL = os.path.join(RACINE, "enrolement")
+DEMANDES = os.path.join(SPOOL, "demandes")
+
+TAILLE_LIGNE = 4 * 1024
+TAILLE_AUTORITES = 4 * 1024
+TAILLE_REGISTRE = 64 * 1024
+EXPIRATION_S = 15 * 60
+MAX_ATTENTE = 20
+DEBIT_MAX = 3  # dépôts par adresse source par fenêtre d'expiration
+
+# Les formes FERMÉES de FORMAT § 11.7, recopiées de la CLI (signatures.RX_NOM, signatures.RX_CLE_PUBLIQUE,
+# ancre.RX_AGE, ancre.RX_NONCE, registre.CAPACITES et NOMS_RESERVES) : un banc compare les deux, octet pour octet.
+RX_NOM = re.compile(r"[a-z][a-z0-9-]{0,30}[a-z0-9]")
+RX_SSH = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp256) [A-Za-z0-9+/]+={0,2}")
+RX_AGE = re.compile(r"age1[023456789acdefghjklmnpqrstuvwxyz]{58}")
+RX_NONCE = re.compile(r"[0-9a-f]{32}")
+RX_ORIGINE = re.compile(r"[0-9A-Fa-f.:]{1,45}")
+RX_ID = re.compile(r"[0-9a-f]{16}")
+CAPACITES = ("autoriser", "ecrire:infra", "ecrire:perso", "ecrire:serveur", "journal", "lire:infra", "lire:perso",
+             "lire:serveur")
+NOMS_RESERVES = ("enrolement", "synchroniseur", "service", "secours", "autorite", "coffre", "root", "admin")
+DEBUT_SIGNATURE = "-----BEGIN SSH SIGNATURE-----\n"
+FIN_SIGNATURE = "-----END SSH SIGNATURE-----\n"
+
+
+class Refus(Exception):
+    def __init__(self, message: str, code: int = 77) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def hote(message: str) -> Refus:
+    return Refus("hôte : %s — rien n'a été déposé" % message, 75)
+
+
+# ── le dépôt (lecture seule) ───────────────────────────────────────────────────────────────────────
+
+
+def lire_main(chemin: str, borne: int):
+    """Le fichier `chemin` de la branche `main`, ou None s'il n'y est pas. Environnement reconstruit, aucune
+    configuration système ni globale ; `safe.directory` pour CE dépôt seulement (il appartient au service)."""
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/", "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null"}
+    base = ["git", "-c", "safe.directory=" + DEPOT, "--git-dir", DEPOT]
+    try:
+        r = subprocess.run(base + ["rev-parse", "--verify", "--quiet", "main:" + chemin], env=env,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        if r.returncode != 0:
+            if subprocess.run(base + ["rev-parse", "--verify", "--quiet", "main"], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=30).returncode == 0:
+                return None  # la branche existe, le fichier non
+            raise hote("dépôt illisible")
+        sha = r.stdout.decode("ascii").strip()
+        r = subprocess.run(base + ["cat-file", "blob", sha], env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=30)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
+        raise hote("git injoignable") from None
+    if r.returncode != 0 or len(r.stdout) > borne:
+        raise hote("%s illisible ou démesuré" % chemin)
+    return r.stdout
+
+
+def noms_inscrits():
+    """Les noms du registre (actifs ou révoqués : un nom ne se réattribue jamais). Sans registre : aucun."""
+    octets = lire_main("cles/registre.json", TAILLE_REGISTRE)
+    if octets is None:
+        return set()
+    try:
+        d = json.loads(octets.decode("utf-8"))
+        return set(d["appareils"])
+    except (ValueError, KeyError, TypeError):
+        raise hote("registre illisible : le nom demandé ne peut pas être jugé") from None
+
+
+# ── le spool (verrouillé) ──────────────────────────────────────────────────────────────────────────
+
+
+class Spool:
+    """`enrolement/` (0700) : `demandes/<id>.json`, `nonces.json`, `debit.json`, sous un verrou exclusif."""
+
+    def __enter__(self):
+        try:
+            os.makedirs(DEMANDES, mode=0o700, exist_ok=True)
+            self.verrou = os.open(os.path.join(SPOOL, ".verrou"), os.O_RDWR | os.O_CREAT, 0o600)
+            fin = time.time() + 20
+            while True:
+                try:
+                    fcntl.flock(self.verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() > fin:
+                        raise hote("spool verrouillé")
+                    time.sleep(0.1)
+        except OSError:
+            raise hote("spool inaccessible") from None
+        self.maintenant = int(time.time())
+        return self
+
+    def __exit__(self, *exc) -> None:
+        os.close(self.verrou)
+
+    def lire(self, nom: str, defaut):
+        try:
+            with open(os.path.join(SPOOL, nom), encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return defaut
+        except (OSError, ValueError):
+            raise hote("%s illisible" % nom) from None
+
+    def ecrire(self, chemin: str, objet) -> None:
+        temporaire = chemin + ".tmp"
+        with open(temporaire, "w", encoding="utf-8") as f:
+            json.dump(objet, f, separators=(",", ":"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(temporaire, 0o600)
+        os.replace(temporaire, chemin)
+
+    def en_attente(self):
+        """Les demandes NON expirées ; les expirées sont SUPPRIMÉES (purge à chaque passage, sous le verrou)."""
+        vivantes = []
+        for nom in sorted(os.listdir(DEMANDES)):
+            chemin = os.path.join(DEMANDES, nom)
+            if not nom.endswith(".json") or not RX_ID.fullmatch(nom[:-5]):
+                continue  # un .tmp interrompu ou un intrus : ni lu, ni servi
+            try:
+                with open(chemin, encoding="utf-8") as f:
+                    d = json.load(f)
+                age = self.maintenant - int(d["depose"])
+            except (OSError, ValueError, KeyError, TypeError):
+                raise hote("demande %s illisible" % nom) from None
+            if age > EXPIRATION_S or age < -60:  # une date de dépôt dans le futur : horloge reculée, on purge aussi
+                os.unlink(chemin)
+                continue
+            vivantes.append((nom[:-5], max(0, age), d))
+        return vivantes
+
+    def fenetre(self, nom: str):
+        """Un dictionnaire {clé: [dates]} réduit à la fenêtre d'expiration."""
+        brut = self.lire(nom, {})
+        if not isinstance(brut, dict):
+            raise hote("%s hors forme" % nom)
+        # Une clé dont toutes les dates sont sorties de la fenêtre DISPARAÎT : sinon `in` la verrait encore (un nonce
+        # jamais oublié) et le fichier grossirait sans fin. Le prochain `ecrire` la retire du disque.
+        reduit = {}
+        for k, v in brut.items():
+            dates = [t for t in v if isinstance(t, int) and self.maintenant - t <= EXPIRATION_S] \
+                if isinstance(v, list) else []
+            if dates:
+                reduit[k] = dates
+        return reduit
+
+
+# ── la forme d'une demande ─────────────────────────────────────────────────────────────────────────
+
+
+def cles_exactes(d, attendues, quoi: str) -> None:
+    if not isinstance(d, dict) or set(d) != set(attendues):
+        raise Refus("%s : clés %s exactement" % (quoi, ", ".join(sorted(attendues))))
+
+
+def analyser_ligne(ligne: bytes):
+    """(demande, ligne normalisée) ou Refus. La forme seule : la preuve de possession est jugée par la CLI."""
+    if not ligne.endswith(b"\n") or len(ligne) > TAILLE_LIGNE or ligne.count(b"\n") != 1:
+        raise Refus("une ligne JSON de %d octets au plus, terminée par un saut de ligne" % TAILLE_LIGNE)
+    try:
+        d = json.loads(ligne.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refus("ligne : JSON illisible") from None
+    cles_exactes(d, ("demande_b64", "signature"), "ligne")
+    if not isinstance(d["demande_b64"], str) or not isinstance(d["signature"], str):
+        raise Refus("ligne : deux chaînes attendues")
+    s = d["signature"]
+    if not (s.startswith(DEBUT_SIGNATURE) and s.endswith(FIN_SIGNATURE)) or len(s) > 2048:
+        raise Refus("signature : enveloppe SSHSIG armée attendue")
+    try:
+        octets = base64.b64decode(d["demande_b64"], validate=True)
+        demande = json.loads(octets.decode("utf-8"))
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        raise Refus("demande_b64 : base64 d'un document JSON attendu") from None
+    cles_exactes(demande, ("format", "nom", "ssh", "age", "capacites_demandees", "nonce"), "demande")
+    if type(demande["format"]) is not int or demande["format"] != 1:
+        raise Refus("demande : format 1 attendu")
+    for champ, rx in (("nom", RX_NOM), ("ssh", RX_SSH), ("age", RX_AGE), ("nonce", RX_NONCE)):
+        if not isinstance(demande[champ], str) or not rx.fullmatch(demande[champ]):
+            raise Refus("demande : %s hors forme" % champ)
+    caps = demande["capacites_demandees"]
+    # Le type de chaque élément AVANT de trier : `sorted` sur [1, "a"] lèverait TypeError (une trace, pas un refus).
+    if (not isinstance(caps, list) or not caps or any(not isinstance(c, str) for c in caps)
+            or caps != sorted(set(caps)) or not set(caps) <= set(CAPACITES)):
+        raise Refus("demande : capacites_demandees, liste triée sans doublon parmi %s" % ", ".join(CAPACITES))
+    if demande["nom"] in NOMS_RESERVES:
+        raise Refus("demande : le nom « %s » est réservé" % demande["nom"])
+    return demande, (json.dumps(d, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+
+
+def origine() -> str:
+    """L'adresse source vue par sshd (SSH_CLIENT = « ip port port »), jamais une valeur du client."""
+    champs = os.environ.get("SSH_CLIENT", "").split(" ")
+    return champs[0] if champs and RX_ORIGINE.fullmatch(champs[0]) else "inconnue"
+
+
+# ── les verbes ─────────────────────────────────────────────────────────────────────────────────────
+
+
+def servir_autorites() -> int:
+    octets = lire_main("cles/autorites.json", TAILLE_AUTORITES)
+    if octets is None:
+        raise Refus("aucune chaîne d'autorités au dépôt : l'enrôlement n'est pas ouvert")
+    sys.stdout.buffer.write(octets)
+    return 0
+
+
+def deposer() -> int:
+    # TOUTE l'entrée (bornée), pas `readline` : une seconde ligne ou un reste après le saut de ligne serait ignoré en
+    # silence au lieu d'être refusé. Le client ferme son entrée après sa ligne (ssh transmet la fin de fichier).
+    ligne = sys.stdin.buffer.read(TAILLE_LIGNE + 1)
+    demande, normalisee = analyser_ligne(ligne)
+    inscrits = noms_inscrits()  # AVANT le verrou : git peut être lent, le spool n'attend pas
+    if demande["nom"] in inscrits:
+        raise Refus("le nom « %s » est déjà inscrit au registre" % demande["nom"])
+    source = origine()
+    with Spool() as sp:
+        attente = sp.en_attente()
+        if len(attente) >= MAX_ATTENTE:
+            raise Refus("%d demandes en attente : la file est pleine, réessayer plus tard" % MAX_ATTENTE)
+        if any(d["nom"] == demande["nom"] for _, _, d in attente):
+            raise Refus("une demande pour « %s » est déjà en attente" % demande["nom"])
+        nonces = sp.fenetre("nonces.json")
+        if demande["nonce"] in nonces:
+            raise Refus("nonce déjà présenté : une demande ne se rejoue pas")
+        debit = sp.fenetre("debit.json")
+        if len(debit.get(source, [])) >= DEBIT_MAX:
+            raise Refus("%d dépôts depuis %s en 15 minutes : réessayer plus tard" % (DEBIT_MAX, source))
+        id_ = hashlib.sha256(normalisee).hexdigest()[:16]
+        corps = json.loads(normalisee.decode("ascii"))
+        # La demande d'abord, les mémoires ensuite : une coupure entre les deux laisse une demande de trop dans la
+        # fenêtre, jamais un nonce mémorisé sans sa demande (qui refuserait une demande jamais déposée).
+        sp.ecrire(os.path.join(DEMANDES, id_ + ".json"), {
+            "depose": sp.maintenant, "origine": source, "nom": demande["nom"],
+            "demande_b64": corps["demande_b64"], "signature": corps["signature"]})
+        nonces[demande["nonce"]] = [sp.maintenant]
+        debit.setdefault(source, []).append(sp.maintenant)
+        sp.ecrire(os.path.join(SPOOL, "nonces.json"), nonces)
+        sp.ecrire(os.path.join(SPOOL, "debit.json"), debit)
+    notifier(demande, source)
+    sys.stdout.write("demande déposée (%s), en attente d'approbation\n" % id_)
+    return 0
+
+
+def notifier(demande, source: str) -> None:
+    """UN message par demande, par le canal du serveur (Telegram), sans aucune valeur de secret. Jamais fatal : la
+    demande est déposée, l'approbateur la voit dans Coffre.app avec ou sans message."""
+    argv = [NOTIFIER, "-e", "Coffre", "-s", "Demande d'accès : %s" % demande["nom"],
+            "-d", "%s demande %s depuis %s. Comparer le code dans Coffre.app avant d'approuver (expire dans 15 min)."
+            % (demande["nom"], ", ".join(demande["capacites_demandees"]), source), "-i", "normal"]
+    try:
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=20)
+        ok = r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    if not ok:
+        sys.stderr.write("enrolement : notification non envoyée (la demande est déposée)\n")
+
+
+def file() -> int:
+    with Spool() as sp:
+        attente = sp.en_attente()
+    attente.sort(key=lambda x: -x[1])  # la plus ancienne d'abord
+    sys.stdout.write(json.dumps({"demandes": [
+        {"id": id_, "depuis_s": age, "origine": d["origine"], "demande_b64": d["demande_b64"],
+         "signature": d["signature"]} for id_, age, d in attente]}, separators=(",", ":")) + "\n")
+    return 0
+
+
+def main(argv) -> int:
+    os.umask(0o077)
+    if argv == ["guichet"]:
+        verbe = os.environ.get("SSH_ORIGINAL_COMMAND")
+        if verbe is None:
+            raise Refus("session interactive")
+        if verbe == "autorites":
+            return servir_autorites()
+        if verbe == "deposer":
+            return deposer()
+        raise Refus("commande non admise (autorites ou deposer)")
+    if argv == ["file"]:
+        return file()
+    raise Refus("usage : enrolement guichet | enrolement file")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Refus as e:
+        sys.stderr.write("enrolement : %s — refusé\n" % e if e.code == 77 else "enrolement : %s\n" % e)
+        sys.exit(e.code)
+    except Exception:  # noqa: BLE001 — jamais de trace vers le client (elle dirait l'intérieur de l'hôte)
+        sys.stderr.write("enrolement : erreur interne de l'hôte — rien n'a été déposé\n")
+        sys.exit(75)

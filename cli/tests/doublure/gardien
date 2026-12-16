@@ -1,0 +1,15 @@
+#!/bin/bash
+# gardien <pid du banc> <commande…> — lance le service réel de banc et ne le laisse JAMAIS
+# orphelin : si le processus de banc meurt (tué, borne atteinte), le service est arrêté lui
+# aussi. SIGTERM au gardien ⇒ SIGTERM au service, attente de sa fin propre (uvicorn), sortie.
+set -u
+banc="$1"; shift
+"$@" &
+service=$!
+arreter() { kill -TERM "$service" 2>/dev/null; wait "$service" 2>/dev/null; exit 0; }
+trap arreter TERM INT HUP
+while kill -0 "$banc" 2>/dev/null && kill -0 "$service" 2>/dev/null; do
+  sleep 0.5 &
+  wait $!
+done
+arreter

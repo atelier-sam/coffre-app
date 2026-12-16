@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"><title>Coffre</title>
+<link rel="stylesheet" href="style.css">
+<style>
+body::before{content:"";position:fixed;inset:0;z-index:-1;pointer-events:none;background:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 0 0 0 0 .09'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E") 0 0/120px 120px}
+main{padding:14px;display:flex;flex-direction:column;gap:10px}
+.tete{display:flex;align-items:center;gap:10px}
+.tete .icone{align-self:flex-start;margin:-4px -4px 0 0}
+</style>
+</head>
+<body>
+<main id="carte" hidden>
+  <div class="tete"><span class="tuile" id="tuile"></span><div class="g"><div class="t" id="titre"></div><div class="s" id="sous"></div></div>
+    <button class="icone" id="fermer" data-i="x" data-s="14" title="Plus tard" aria-label="Plus tard"></button></div>
+  <div id="corps" style="display:contents">
+    <div class="ligne cle"><label for="service">Service</label><span class="champ"><input id="service" list="services" autocomplete="off" spellcheck="false" placeholder="ex. github"><span class="neuf" id="neuf" hidden>nouveau</span></span></div>
+    <div class="ligne cle"><label for="champ">Champ</label><span class="champ"><input id="champ" list="champs" autocomplete="off" spellcheck="false" placeholder="ex. api_key"></span></div>
+    <div class="ligne compte"><label for="identifiant">Compte</label><span class="champ"><input id="identifiant" autocomplete="off" spellcheck="false" placeholder="identifiant ou adresse"></span></div>
+    <div class="ligne"><span class="nom">Valeur</span><span class="champ"><span class="valeur" id="valeur"></span><button class="icone" id="voir" data-i="eye" title="Montrer" aria-label="Montrer la valeur" aria-pressed="false"></button></span></div>
+  </div>
+  <div class="note" id="note" role="status"></div>
+  <div class="actions" id="actions"><button class="bouton" id="second"></button><button class="bouton principal" id="ranger"></button></div>
+  <datalist id="services"></datalist><datalist id="champs"></datalist>
+</main>
+<script src="detecteur.js"></script><script src="commun.js"></script><script src="cadre.js"></script>
+</body>
+</html>

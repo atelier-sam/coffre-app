@@ -1,0 +1,9 @@
+{
+  "name": "com.atelier.coffre",
+  "description": "Coffre — hôte natif signé de Coffre.app : relaie l'extension de capture vers la session de l'app",
+  "path": "@CHEMIN_HOTE@",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://cjhheajljcaondfpolbpfihgpbeaffib/"
+  ]
+}
